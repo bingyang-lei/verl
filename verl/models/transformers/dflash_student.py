@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+from contextlib import nullcontext
 from typing import Any, Callable, Optional, cast
 
 import torch
@@ -270,6 +271,16 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
             raise ValueError("DFLASH OPD requires draft_model.block_size or draft_model.config.block_size.")
         return int(block_size)
 
+    def _draft_sdpa_context(self):
+        if torch.cuda.is_available():
+            return torch.backends.cuda.sdp_kernel(
+                enable_flash=True,
+                enable_math=True,
+                enable_mem_efficient=True,
+                enable_cudnn=False,
+            )
+        return nullcontext()
+
     def _create_position_ids_for_anchors(self, anchor_positions: torch.Tensor, block_size: int) -> torch.Tensor:
         batch_size, num_blocks = anchor_positions.shape
         device = anchor_positions.device
@@ -469,13 +480,14 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 device=input_ids.device,
             )
 
-        draft_outputs = self.draft_model(
-            position_ids=full_position_ids,
-            attention_mask=draft_attention_mask,
-            noise_embedding=noise_embedding,
-            target_hidden=target_hidden,
-            use_cache=False,
-        )
+        with self._draft_sdpa_context():
+            draft_outputs = self.draft_model(
+                position_ids=full_position_ids,
+                attention_mask=draft_attention_mask,
+                noise_embedding=noise_embedding,
+                target_hidden=target_hidden,
+                use_cache=False,
+            )
         draft_hidden = draft_outputs[0] if isinstance(draft_outputs, tuple) else draft_outputs
         if hasattr(draft_hidden, "last_hidden_state"):
             draft_hidden = draft_hidden.last_hidden_state
