@@ -351,6 +351,59 @@ def compute_throughout_metrics(batch: DataProto, timing_raw: dict[str, float], n
     }
 
 
+def _to_optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, np.ndarray):
+        if value.shape != ():
+            return None
+        value = value.item()
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(value):
+        return None
+    return value
+
+
+def compute_sglang_rollout_metrics(gen_batch_output: DataProto, timing_raw: dict[str, float]) -> dict[str, Any]:
+    """Compute batch-level SGLang speculative rollout metrics."""
+    non_tensor_batch = gen_batch_output.non_tensor_batch
+    completion_tokens = non_tensor_batch.get("sglang_completion_tokens")
+    if completion_tokens is None:
+        return {}
+
+    total_completion_tokens = 0.0
+    for value in completion_tokens:
+        value = _to_optional_float(value)
+        if value is not None and value >= 0:
+            total_completion_tokens += value
+
+    metrics = {}
+    gen_time = timing_raw.get("gen")
+    if total_completion_tokens > 0 and gen_time is not None and gen_time > 0:
+        metrics["rollout/sglang_throughput"] = total_completion_tokens / gen_time
+
+    spec_verify_ct = non_tensor_batch.get("sglang_spec_verify_ct")
+    if spec_verify_ct is None:
+        return metrics
+
+    total_verify_ct = 0.0
+    completion_tokens_for_spec = 0.0
+    for token_value, verify_value in zip(completion_tokens, spec_verify_ct, strict=False):
+        token_value = _to_optional_float(token_value)
+        verify_value = _to_optional_float(verify_value)
+        if token_value is None or verify_value is None or verify_value <= 0:
+            continue
+        completion_tokens_for_spec += token_value
+        total_verify_ct += verify_value
+
+    if total_verify_ct > 0:
+        metrics["rollout/sglang_spec_accept_length"] = completion_tokens_for_spec / total_verify_ct
+    return metrics
+
+
 def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None) -> dict[str, float]:
     """
     Compute variance proxy metrics using the simplified expected squared norm approach.

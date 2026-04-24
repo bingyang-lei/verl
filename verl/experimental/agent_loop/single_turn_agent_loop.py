@@ -58,6 +58,9 @@ class SingleTurnAgentLoop(AgentLoopBase):
 
         # 3. generate sequences
         metrics = {}
+        generate_kwargs = {}
+        if getattr(self.rollout_config, "name", None) == "sglang" and kwargs.get("experiment_name") is not None:
+            generate_kwargs["experiment_name"] = kwargs["experiment_name"]
         with simple_timer("generate_sequences", metrics):
             output: TokenOutput = await self.server_manager.generate(
                 request_id=uuid4().hex,
@@ -65,6 +68,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 sampling_params=sampling_params,
                 image_data=images,
                 video_data=videos,
+                **generate_kwargs,
             )
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1

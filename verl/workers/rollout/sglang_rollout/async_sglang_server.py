@@ -17,6 +17,8 @@ import dataclasses
 import json
 import logging
 import os
+import time
+from pathlib import Path
 from typing import Any, Optional
 
 import ray
@@ -54,6 +56,17 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 visible_devices_keyword = get_visible_devices_keyword()
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def _safe_experiment_path(experiment_name: Optional[str]) -> Path:
+    raw_name = experiment_name or os.environ.get("WANDB_NAME") or os.environ.get("EXP_NAME") or "unknown"
+    raw_name = str(raw_name).strip().lstrip("/\\") or "unknown"
+    parts = [part for part in Path(raw_name).parts if part not in ("", ".", "..")]
+    return Path(*parts) if parts else Path("unknown")
 
 
 def _extract_prompt_logprobs_sglang(
@@ -430,6 +443,7 @@ class SGLangHttpServer:
         request_id: str,
         image_data: Optional[list[Any]] = None,
         video_data: Optional[list[Any]] = None,
+        experiment_name: Optional[str] = None,
     ) -> TokenOutput:
         """Generate sequence with token-in-token-out."""
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
@@ -533,12 +547,36 @@ class SGLangHttpServer:
                     -1, hf_config.num_hidden_layers, hf_config.num_experts_per_tok
                 )
 
-        extra_fields = {"global_steps": self.global_steps}
+        extra_fields = {
+            "global_steps": self.global_steps,
+            "sglang_completion_tokens": meta_info.get("completion_tokens", len(token_ids)),
+        }
+        for meta_key, extra_key in (
+            ("spec_accept_length", "sglang_spec_accept_length"),
+            ("spec_verify_ct", "sglang_spec_verify_ct"),
+            ("decode_throughput", "sglang_decode_throughput"),
+        ):
+            if meta_key in meta_info:
+                extra_fields[extra_key] = meta_info[meta_key]
+
         dflash_reject_token_mask = meta_info.get("dflash_reject_token_mask")
         if dflash_reject_token_mask is not None:
-            extra_fields["dflash_reject_token_indices"] = [
+            dflash_reject_token_indices = [
                 idx for idx, is_reject in enumerate(dflash_reject_token_mask[: len(token_ids)]) if bool(is_reject)
             ]
+            extra_fields["dflash_reject_token_indices"] = dflash_reject_token_indices
+            if len(token_ids) > 0 and len(dflash_reject_token_indices) == 0:
+                try:
+                    self._write_dflash_outlier_log(
+                        experiment_name=experiment_name,
+                        request_id=request_id,
+                        prompt_ids=prompt_ids,
+                        token_ids=token_ids,
+                        meta_info=meta_info,
+                        reject_mask_len=len(dflash_reject_token_mask),
+                    )
+                except Exception:
+                    logger.exception("Failed to write DFLASH OPD outlier log for request %s.", request_id)
         if prompt_logprobs is not None:
             _extract_prompt_logprobs_sglang(
                 meta_info=meta_info,
@@ -554,6 +592,54 @@ class SGLangHttpServer:
             stop_reason=finish_reason,
             extra_fields=extra_fields,
         )
+
+    def _decode_token_ids(self, token_ids: Any) -> Optional[str]:
+        tokenizer = getattr(getattr(self, "tokenizer_manager", None), "tokenizer", None)
+        if tokenizer is None:
+            return None
+        if hasattr(token_ids, "tolist"):
+            token_ids = token_ids.tolist()
+        return tokenizer.decode(list(token_ids), skip_special_tokens=False)
+
+    def _write_dflash_outlier_log(
+        self,
+        *,
+        experiment_name: Optional[str],
+        request_id: str,
+        prompt_ids: Any,
+        token_ids: list[int],
+        meta_info: dict[str, Any],
+        reject_mask_len: int,
+    ) -> None:
+        prompt_token_ids = prompt_ids.tolist() if hasattr(prompt_ids, "tolist") else list(prompt_ids)
+        prompt_text = self._decode_token_ids(prompt_token_ids)
+        response_text = self._decode_token_ids(token_ids)
+        record = {
+            "timestamp": time.time(),
+            "global_steps": self.global_steps,
+            "request_id": request_id,
+            "reason": "empty_dflash_reject_token_indices",
+            "finish_reason": meta_info.get("finish_reason"),
+            "completion_tokens": meta_info.get("completion_tokens", len(token_ids)),
+            "dflash_reject_token_mask_len": reject_mask_len,
+            "prompt_token_ids": prompt_token_ids,
+            "response_token_ids": list(token_ids),
+            "prompt_text": prompt_text,
+            "response_text": response_text,
+            "sample_text": prompt_text + response_text if prompt_text is not None and response_text is not None else None,
+        }
+        log_path = _repo_root() / "logs" / _safe_experiment_path(experiment_name) / "outlier.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fout:
+            try:
+                import fcntl
+
+                fcntl.flock(fout.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                fcntl = None
+            fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if fcntl is not None:
+                fcntl.flock(fout.fileno(), fcntl.LOCK_UN)
 
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""
