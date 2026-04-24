@@ -30,7 +30,7 @@ USE_FUSED_KERNELS=False
 DISTILLATION_LOSS_MAX_CLAMP=10.0
 DISTILLATION_LOG_PROB_MIN_CLAMP=-10.0
 
-PROJECT_NAME='verl_on_policy_distillation_example_gsm8k'
+WANDB_PROJECT='verl-dflash-opd'
 
 MAX_PROMPT=512
 MAX_RESPONSE_LENGTH=4096
@@ -46,13 +46,15 @@ TEACHER_WORLD_SIZE=4
 
 SP=1
 
-EXP_NAME="fsdp/student-${STUDENT_MODEL}/teacher-${TEACHER_MODEL}/loss-${DISTILLATION_LOSS_MODE}/pg-${USE_POLICY_GRADIENT}"
+EXP_NAME="fsdp/student-teacher/loss-${DISTILLATION_LOSS_MODE}"
 
-ENFORCE_EAGER=True # true for faster debugging
+ENFORCE_EAGER=False # true for faster debugging
 
 # Log to local wandb directory without syncing to wandb cloud.
 export WANDB_MODE=offline
 export WANDB_DIR=${WANDB_DIR:-"./wandb_offline"}
+export WANDB_PROJECT
+export WANDB_NAME="$EXP_NAME"
 
 ############################ Paths ############################
 
@@ -78,7 +80,7 @@ MODEL=(
     +actor_rollout_ref.model.override_config.verl_composed_dflash_student=True
     +actor_rollout_ref.model.override_config.verl_dflash_main_model_path="$MAIN_MODEL_PATH"
     +actor_rollout_ref.model.override_config.verl_dflash_draft_model_path="$DRAFT_MODEL_PATH"
-    actor_rollout_ref.model.enable_gradient_checkpointing=True
+    actor_rollout_ref.model.enable_gradient_checkpointing=False
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=$USE_FUSED_KERNELS
     actor_rollout_ref.actor.use_torch_compile=True
@@ -93,13 +95,13 @@ DISTILLATION=(
     distillation.teacher_models.teacher_model.model_path="$TEACHER_MODEL_PATH"
     distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=1
     distillation.teacher_models.teacher_model.inference.name=$ROLLOUT_NAME
-    distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.3
+    distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.5
     distillation.teacher_models.teacher_model.inference.enforce_eager=$ENFORCE_EAGER
     distillation.teacher_models.teacher_model.inference.max_model_len=$MAX_NUM_TOKENS
     distillation.teacher_models.teacher_model.inference.max_num_batched_tokens=$MAX_NUM_TOKENS
     distillation.teacher_models.teacher_model.inference.max_num_seqs=$MAX_NUM_TOKENS
     distillation.distillation_loss.loss_mode=$DISTILLATION_LOSS_MODE
-    distillation.distillation_loss.topk=64
+    distillation.distillation_loss.topk=1
     distillation.distillation_loss.use_task_rewards=False
     distillation.distillation_loss.use_policy_gradient=$USE_POLICY_GRADIENT
     distillation.distillation_loss.loss_max_clamp=$DISTILLATION_LOSS_MAX_CLAMP
@@ -112,8 +114,8 @@ STUDENT=(
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$STUDENT_MICRO_BATCH_SIZE_PER_GPU
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$STUDENT_MAX_TOKEN_LEN_PER_GPU
     actor_rollout_ref.actor.use_dynamic_bsz=$USE_DYNAMIC_BSZ
-    actor_rollout_ref.actor.fsdp_config.param_offload=True
-    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
+    actor_rollout_ref.actor.fsdp_config.param_offload=False
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
     actor_rollout_ref.actor.ulysses_sequence_parallel_size=$SP
 )
 
@@ -123,7 +125,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=$USE_DYNAMIC_BSZ
     actor_rollout_ref.rollout.tensor_model_parallel_size=1
     actor_rollout_ref.rollout.name=$ROLLOUT_NAME
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.8
+    # actor_rollout_ref.rollout.gpu_memory_utilization=0.9
     actor_rollout_ref.rollout.calculate_log_probs=False
     actor_rollout_ref.rollout.max_model_len=$MAX_NUM_TOKENS
     actor_rollout_ref.rollout.max_num_batched_tokens=$MAX_NUM_TOKENS
@@ -145,7 +147,7 @@ ALGORITHM=(
 
 TRAINER=(
     trainer.logger='["console","wandb"]'
-    trainer.project_name=$PROJECT_NAME
+    trainer.project_name=$WANDB_PROJECT
     trainer.experiment_name=$EXP_NAME
     trainer.n_gpus_per_node=$STUDENT_WORLD_SIZE
     trainer.nnodes=1
