@@ -1197,6 +1197,12 @@ class RayPPOTrainer:
         old_log_prob = DataProto.from_tensordict(old_log_prob)
         return old_log_prob, old_log_prob_mfu
 
+    def _is_direct_distillation_only(self) -> bool:
+        if not is_distillation_enabled(self.config.get("distillation")) or self.distillation_config is None:
+            return False
+        loss_config = self.distillation_config.distillation_loss
+        return (not loss_config.use_policy_gradient) and (not loss_config.use_task_rewards)
+
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -1430,6 +1436,7 @@ class RayPPOTrainer:
                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+                    direct_distillation_only = self._is_direct_distillation_only()
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
                         from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
@@ -1437,6 +1444,11 @@ class RayPPOTrainer:
                             batch=batch,
                             rollout_corr_config=rollout_corr_config,
                             policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
+                        )
+                    elif direct_distillation_only:
+                        logger.info(
+                            "Skipping old_log_probs recomputation for direct distillation "
+                            "(use_policy_gradient=False, use_task_rewards=False)."
                         )
                     else:  # Recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
@@ -1471,7 +1483,8 @@ class RayPPOTrainer:
 
                                 metrics.update(calculate_debug_metrics(batch))
 
-                    assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
+                    if not direct_distillation_only:
+                        assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
 
                     if self.use_reference_policy:
                         # compute reference log_prob
