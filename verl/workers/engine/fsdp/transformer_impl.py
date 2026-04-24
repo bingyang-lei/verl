@@ -1211,7 +1211,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         if output_args.get("dflash_opd", False):
-            if not hasattr(output, "dflash_log_probs"):
+            if isinstance(output, dict):
+                dflash_log_probs = output.get("dflash_log_probs")
+                dflash_entropy = output.get("dflash_entropy")
+            else:
+                dflash_log_probs = getattr(output, "dflash_log_probs", None)
+                dflash_entropy = getattr(output, "dflash_entropy", None)
+
+            if dflash_log_probs is None:
                 raise RuntimeError("Composed DFLASH OPD forward did not return dflash_log_probs.")
 
             def format_dflash_sequence_output(sequence_output: torch.Tensor) -> torch.Tensor:
@@ -1229,12 +1236,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     [sequence_output[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0
                 )
 
-            model_output = {"log_probs": format_dflash_sequence_output(output.dflash_log_probs)}
+            model_output = {"log_probs": format_dflash_sequence_output(dflash_log_probs)}
             calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
             if calculate_entropy:
-                if getattr(output, "dflash_entropy", None) is None:
+                if dflash_entropy is None:
                     raise RuntimeError("Composed DFLASH OPD forward did not return dflash_entropy.")
-                model_output["entropy"] = format_dflash_sequence_output(output.dflash_entropy)
+                model_output["entropy"] = format_dflash_sequence_output(dflash_entropy)
             return model_output
 
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)

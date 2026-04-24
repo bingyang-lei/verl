@@ -121,13 +121,6 @@ def create_dflash_block_mask(
     )
 
 
-class DFlashStudentOutput:
-    def __init__(self, log_probs: torch.Tensor, entropy: Optional[torch.Tensor] = None):
-        self.dflash_log_probs = log_probs
-        self.dflash_entropy = entropy
-        self.logits = None
-
-
 class ComposedDFlashStudentForCausalLM(PreTrainedModel):
     """Train-only composed model: frozen target model + trainable DFLASH draft."""
 
@@ -418,7 +411,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         reject_token_indices: torch.LongTensor,
         calculate_entropy: bool = False,
         **kwargs,
-    ) -> DFlashStudentOutput:
+    ) -> dict[str, torch.Tensor]:
         if input_ids.dim() != 2:
             raise ValueError(f"DFLASH OPD requires padded 2D input_ids, got shape={tuple(input_ids.shape)}.")
 
@@ -529,7 +522,12 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 selected_entropy = -(selected_log_probs_all.exp() * selected_log_probs_all).sum(dim=-1)
                 entropy_by_seq[batch_indices, row_indices] = selected_entropy
 
-        return DFlashStudentOutput(log_probs=log_probs_by_seq, entropy=entropy_by_seq)
+        # Return a plain container so FSDP can discover tensors and attach
+        # pre-backward hooks. A custom object can leave FSDP in IDLE at backward.
+        output = {"dflash_log_probs": log_probs_by_seq}
+        if entropy_by_seq is not None:
+            output["dflash_entropy"] = entropy_by_seq
+        return output
 
     def forward(
         self,
