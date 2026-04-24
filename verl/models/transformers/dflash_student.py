@@ -346,11 +346,10 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                     }
                 )
                 if len(rejects) == 0:
-                    raise ValueError(
-                        "Missing DFLASH reject-token metadata for OPD. "
-                        "Check that the SGLang rollout backend is the patched DFLASH backend."
-                    )
-                if rejects[-1] < response_len - 1:
+                    # Some requests can finish before SGLang records a DFLASH reject boundary.
+                    # Use the response tail as one full-response OPD segment instead of failing.
+                    rejects = [response_len - 1]
+                elif rejects[-1] < response_len - 1:
                     rejects.append(response_len - 1)
                 anchors_resp = [-1] + rejects
                 boundaries_resp = rejects
