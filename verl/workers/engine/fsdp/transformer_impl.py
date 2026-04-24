@@ -940,7 +940,105 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
+    def _is_composed_dflash_module(self) -> bool:
+        module = getattr(self, "module", None)
+        while module is not None and hasattr(module, "module"):
+            module = module.module
+        return module is not None and module.__class__.__name__ == "ComposedDFlashStudentForCausalLM"
+
+    @staticmethod
+    def _normalize_dflash_reject_indices(raw_indices, batch_size: int) -> list[list[int]]:
+        if raw_indices is None:
+            return []
+        if hasattr(raw_indices, "tolist"):
+            raw_indices = raw_indices.tolist()
+        if batch_size == 1 and (not isinstance(raw_indices, (list, tuple)) or (
+            raw_indices and all(not isinstance(item, (list, tuple)) for item in raw_indices)
+        )):
+            raw_indices = [raw_indices]
+        normalized: list[list[int]] = []
+        for item in raw_indices:
+            if item is None:
+                normalized.append([])
+            elif hasattr(item, "tolist"):
+                normalized.append([int(x) for x in item.tolist()])
+            elif isinstance(item, (list, tuple)):
+                normalized.append([int(x) for x in item])
+            else:
+                normalized.append([int(item)])
+        return normalized
+
+    def _prepare_composed_dflash_inputs(self, micro_batch: TensorDict):
+        pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
+        input_ids = micro_batch["input_ids"]
+        position_ids = micro_batch["position_ids"]
+        attention_mask = micro_batch["attention_mask"]
+        prompts = micro_batch["prompts"]
+        responses = micro_batch["responses"]
+
+        if input_ids.is_nested:
+            batch_size = micro_batch.batch_size[0]
+            seq_lengths = input_ids.offsets().diff()
+            max_seq_len = int(seq_lengths.max().item())
+            input_ids = torch.nested.to_padded_tensor(
+                input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
+            )
+            attention_mask = torch.nested.to_padded_tensor(
+                attention_mask, padding=0, output_size=(batch_size, max_seq_len)
+            )
+            if position_ids.dim() == 3:
+                position_ids = torch.nested.to_padded_tensor(
+                    position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
+                ).transpose(0, 1)
+            else:
+                position_ids = torch.nested.to_padded_tensor(
+                    position_ids, padding=0, output_size=(batch_size, max_seq_len)
+                )
+        else:
+            batch_size = input_ids.shape[0]
+
+        if prompts.is_nested:
+            prompt_lengths = prompts.offsets().diff().to(device=input_ids.device, dtype=torch.long)
+        else:
+            prompt_lengths = attention_mask[:, : prompts.shape[1]].sum(dim=1).to(torch.long)
+        if responses.is_nested:
+            response_lengths = responses.offsets().diff().to(device=input_ids.device, dtype=torch.long)
+        else:
+            response_lengths = attention_mask[:, prompts.shape[1] :].sum(dim=1).to(torch.long)
+
+        raw_reject_indices = tu.get_non_tensor_data(
+            data=micro_batch, key="dflash_reject_token_indices", default=None
+        )
+        reject_indices = self._normalize_dflash_reject_indices(raw_reject_indices, batch_size=batch_size)
+        if len(reject_indices) != batch_size:
+            raise ValueError(
+                "DFLASH OPD reject metadata batch size mismatch: "
+                f"got {len(reject_indices)} entries for batch_size={batch_size}."
+            )
+        max_rejects = max((len(item) for item in reject_indices), default=0)
+        reject_tensor = torch.full(
+            (batch_size, max(max_rejects, 1)), -1, dtype=torch.long, device=input_ids.device
+        )
+        for i, sample_indices in enumerate(reject_indices):
+            if sample_indices:
+                reject_tensor[i, : len(sample_indices)] = torch.tensor(
+                    sample_indices, dtype=torch.long, device=input_ids.device
+                )
+
+        model_inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "dflash_prompt_lengths": prompt_lengths,
+            "dflash_response_lengths": response_lengths,
+            "dflash_reject_token_indices": reject_tensor,
+        }
+        return model_inputs, {"dflash_opd": True}
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
+        if self._is_composed_dflash_module():
+            return self._prepare_composed_dflash_inputs(micro_batch=micro_batch)
+
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
@@ -1081,6 +1179,23 @@ class FSDPEngineWithLMHead(FSDPEngine):
         return model_inputs, output_args
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
+        if output_args.get("dflash_opd", False):
+            if not hasattr(output, "dflash_log_probs"):
+                raise RuntimeError("Composed DFLASH OPD forward did not return dflash_log_probs.")
+            log_probs = output.dflash_log_probs
+            input_ids = micro_batch["input_ids"]
+            if input_ids.is_nested:
+                seq_lens = input_ids.offsets().diff()
+                values = torch.cat([log_probs[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0)
+                log_probs = torch.nested.nested_tensor_from_jagged(values, input_ids.offsets())
+            else:
+                attention_mask = micro_batch["attention_mask"]
+                seq_lens = attention_mask.sum(dim=1).to(torch.long)
+                log_probs = torch.cat(
+                    [log_probs[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0
+                )
+            return {"log_probs": log_probs}
+
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)

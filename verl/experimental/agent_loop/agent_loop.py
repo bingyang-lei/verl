@@ -236,10 +236,13 @@ class AgentLoopOutput(BaseModel):
             output["extra_fields"].pop("teacher_ids", None),
             output["extra_fields"].pop("teacher_logprobs", None),
         )
+        dflash_reject_token_indices = output["extra_fields"].pop("dflash_reject_token_indices", None)
         if teacher_ids is not None:
             output["teacher_ids"] = teacher_ids
         if teacher_logprobs is not None:
             output["teacher_logprobs"] = teacher_logprobs
+        if dflash_reject_token_indices is not None:
+            output["dflash_reject_token_indices"] = dflash_reject_token_indices
         return output
 
 

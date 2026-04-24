@@ -19,11 +19,21 @@ import os
 from typing import Any, Callable, Optional, cast
 
 import torch
+import torch.nn.functional as F
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, PreTrainedModel, PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+try:
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+
+    FLEX_ATTENTION_AVAILABLE = True
+except ImportError:
+    BlockMask = None
+    create_block_mask = None
+    FLEX_ATTENTION_AVAILABLE = False
 
 
 def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
@@ -47,6 +57,73 @@ def resolve_target_layer_ids(main_model: PreTrainedModel, draft_model: PreTraine
     num_target_layers = int(getattr(main_model.config, "num_hidden_layers"))
     num_draft_layers = int(getattr(draft_model.config, "num_hidden_layers"))
     return build_target_layer_ids(num_target_layers=num_target_layers, num_draft_layers=num_draft_layers)
+
+
+def create_dflash_sdpa_mask(
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    seq_len: int,
+    block_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    batch_size, num_blocks = anchor_positions.shape
+    q_len = num_blocks * block_size
+    kv_len = seq_len + q_len
+
+    q_indices = torch.arange(q_len, device=device).view(1, 1, -1, 1)
+    kv_indices = torch.arange(kv_len, device=device).view(1, 1, 1, -1)
+    q_block_ids = q_indices // block_size
+
+    anchor_expanded = anchor_positions.view(batch_size, 1, num_blocks, 1).repeat_interleave(block_size, dim=2)
+    mask_context = (kv_indices < seq_len) & (kv_indices < anchor_expanded)
+
+    is_draft = kv_indices >= seq_len
+    kv_block_ids = (kv_indices - seq_len) // block_size
+    mask_draft = is_draft & (q_block_ids == kv_block_ids)
+
+    valid_block = block_keep_mask.view(batch_size, 1, num_blocks, 1).repeat_interleave(block_size, dim=2)
+    return (mask_context | mask_draft) & valid_block
+
+
+def create_dflash_block_mask(
+    anchor_positions: torch.Tensor,
+    block_keep_mask: torch.Tensor,
+    seq_len: int,
+    block_size: int,
+    device: torch.device,
+) -> BlockMask:
+    if not FLEX_ATTENTION_AVAILABLE or create_block_mask is None:
+        raise RuntimeError("flex_attention is not available for DFLASH block mask construction.")
+
+    batch_size, num_blocks = anchor_positions.shape
+    q_len = num_blocks * block_size
+    kv_len = seq_len + q_len
+
+    def dflash_mask_mod(b, h, q_idx, kv_idx):
+        q_block_id = q_idx // block_size
+        safe_q_block_id = q_block_id.clamp(max=num_blocks - 1)
+        anchor_pos = anchor_positions[b, safe_q_block_id]
+
+        is_context = kv_idx < seq_len
+        mask_context = is_context & (kv_idx < anchor_pos)
+
+        is_draft = kv_idx >= seq_len
+        kv_block_id = (kv_idx - seq_len) // block_size
+        mask_draft = is_draft & (q_block_id == kv_block_id)
+
+        is_valid_block = block_keep_mask[b, safe_q_block_id]
+        in_bounds = q_block_id < num_blocks
+        return (mask_context | mask_draft) & is_valid_block & in_bounds
+
+    return create_block_mask(
+        dflash_mask_mod, B=batch_size, H=None, Q_LEN=q_len, KV_LEN=kv_len, device=device
+    )
+
+
+class DFlashStudentOutput:
+    def __init__(self, log_probs: torch.Tensor):
+        self.dflash_log_probs = log_probs
+        self.logits = None
 
 
 class ComposedDFlashStudentForCausalLM(PreTrainedModel):
@@ -172,6 +249,270 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         )
         return cast(torch.LongTensor, position_ids_tensor)
 
+    def _get_mask_token_id(self) -> int:
+        mask_token_id = getattr(self.draft_model, "mask_token_id", None)
+        if mask_token_id is None:
+            draft_config = getattr(self.draft_model, "config", None)
+            dflash_config = getattr(draft_config, "dflash_config", None) if draft_config is not None else None
+            if isinstance(dflash_config, dict):
+                mask_token_id = dflash_config.get("mask_token_id")
+        if mask_token_id is None:
+            raise ValueError(
+                "DFLASH OPD requires draft_model.mask_token_id or config.dflash_config['mask_token_id']."
+            )
+        return int(mask_token_id)
+
+    def _get_block_size(self) -> int:
+        block_size = getattr(self.draft_model, "block_size", None)
+        if block_size is None:
+            block_size = getattr(getattr(self.draft_model, "config", None), "block_size", None)
+        if block_size is None:
+            raise ValueError("DFLASH OPD requires draft_model.block_size or draft_model.config.block_size.")
+        return int(block_size)
+
+    def _create_position_ids_for_anchors(self, anchor_positions: torch.Tensor, block_size: int) -> torch.Tensor:
+        batch_size, num_blocks = anchor_positions.shape
+        device = anchor_positions.device
+        offsets = torch.arange(block_size, device=device).view(1, 1, -1)
+        pos_ids = anchor_positions.unsqueeze(-1) + offsets
+        return pos_ids.view(batch_size, -1)
+
+    def _create_noise_embedding_for_anchors(
+        self,
+        input_ids: torch.LongTensor,
+        anchor_positions: torch.Tensor,
+        block_keep_mask: torch.Tensor,
+        block_size: int,
+    ) -> torch.Tensor:
+        batch_size, seq_len = input_ids.shape
+        device = input_ids.device
+        mask_token_id = self._get_mask_token_id()
+        num_blocks = anchor_positions.shape[1]
+
+        noise_ids = torch.full(
+            (batch_size, num_blocks * block_size),
+            mask_token_id,
+            dtype=torch.long,
+            device=device,
+        )
+        block_starts = torch.arange(num_blocks, device=device) * block_size
+        block_starts = block_starts.unsqueeze(0).expand(batch_size, -1)
+
+        safe_anchor_positions = anchor_positions.clamp(0, seq_len - 1)
+        anchor_tokens = torch.gather(input_ids, 1, safe_anchor_positions)
+        batch_indices = torch.arange(batch_size, device=device).unsqueeze(1).expand(batch_size, num_blocks)
+        noise_ids[batch_indices, block_starts] = torch.where(
+            block_keep_mask,
+            anchor_tokens,
+            torch.tensor(mask_token_id, dtype=torch.long, device=device),
+        )
+        return self.get_input_embeddings()(noise_ids)
+
+    def _build_opd_anchor_plan(
+        self,
+        *,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor],
+        prompt_lengths: torch.LongTensor,
+        response_lengths: torch.LongTensor,
+        reject_token_indices: torch.LongTensor,
+        draft_block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size, seq_len = input_ids.shape
+        device = input_ids.device
+
+        all_anchors: list[list[int]] = []
+        all_segment_lens: list[list[int]] = []
+        all_row_starts: list[list[int]] = []
+        max_blocks = 0
+        for batch_idx in range(batch_size):
+            prompt_len = int(prompt_lengths[batch_idx].item())
+            response_len = int(response_lengths[batch_idx].item())
+            if response_len <= 0:
+                anchors_resp = [-1]
+                boundaries_resp: list[int] = []
+            else:
+                raw_rejects = reject_token_indices[batch_idx]
+                rejects = sorted(
+                    {
+                        int(idx.item())
+                        for idx in raw_rejects
+                        if int(idx.item()) >= 0 and int(idx.item()) < response_len
+                    }
+                )
+                if len(rejects) == 0:
+                    raise ValueError(
+                        "Missing DFLASH reject-token metadata for OPD. "
+                        "Check that the SGLang rollout backend is the patched DFLASH backend."
+                    )
+                if rejects[-1] < response_len - 1:
+                    rejects.append(response_len - 1)
+                anchors_resp = [-1] + rejects
+                boundaries_resp = rejects
+
+            sample_anchors: list[int] = []
+            sample_segment_lens: list[int] = []
+            sample_row_starts: list[int] = []
+            for anchor_resp, boundary_resp in zip(anchors_resp, boundaries_resp, strict=False):
+                full_anchor = prompt_len - 1 if anchor_resp < 0 else prompt_len + anchor_resp
+                segment_len = boundary_resp - anchor_resp
+                if segment_len <= 0:
+                    continue
+                segment_len = min(segment_len, draft_block_size - 1)
+                if full_anchor < 0 or full_anchor >= seq_len - 1:
+                    continue
+                sample_anchors.append(full_anchor)
+                sample_segment_lens.append(segment_len)
+                sample_row_starts.append(full_anchor)
+
+            all_anchors.append(sample_anchors)
+            all_segment_lens.append(sample_segment_lens)
+            all_row_starts.append(sample_row_starts)
+            max_blocks = max(max_blocks, len(sample_anchors))
+
+        if max_blocks == 0:
+            raise ValueError("DFLASH OPD found no valid anchor segments in this micro batch.")
+
+        anchor_positions = torch.zeros((batch_size, max_blocks), dtype=torch.long, device=device)
+        segment_lens = torch.zeros((batch_size, max_blocks), dtype=torch.long, device=device)
+        row_starts = torch.zeros((batch_size, max_blocks), dtype=torch.long, device=device)
+        block_keep_mask = torch.zeros((batch_size, max_blocks), dtype=torch.bool, device=device)
+
+        for batch_idx, sample_anchors in enumerate(all_anchors):
+            n_blocks = len(sample_anchors)
+            if n_blocks == 0:
+                continue
+            anchor_positions[batch_idx, :n_blocks] = torch.tensor(sample_anchors, dtype=torch.long, device=device)
+            segment_lens[batch_idx, :n_blocks] = torch.tensor(
+                all_segment_lens[batch_idx], dtype=torch.long, device=device
+            )
+            row_starts[batch_idx, :n_blocks] = torch.tensor(all_row_starts[batch_idx], dtype=torch.long, device=device)
+            block_keep_mask[batch_idx, :n_blocks] = True
+
+        if attention_mask is not None:
+            valid_seq_lens = attention_mask.long().sum(dim=1)
+        else:
+            valid_seq_lens = torch.full((batch_size,), seq_len, dtype=torch.long, device=device)
+        return anchor_positions, segment_lens, row_starts, block_keep_mask, valid_seq_lens
+
+    def _forward_opd(
+        self,
+        *,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor],
+        position_ids: Optional[torch.LongTensor],
+        prompt_lengths: torch.LongTensor,
+        response_lengths: torch.LongTensor,
+        reject_token_indices: torch.LongTensor,
+        **kwargs,
+    ) -> DFlashStudentOutput:
+        if input_ids.dim() != 2:
+            raise ValueError(f"DFLASH OPD requires padded 2D input_ids, got shape={tuple(input_ids.shape)}.")
+
+        target_kwargs = dict(kwargs)
+        target_kwargs.pop("dflash_prompt_lengths", None)
+        target_kwargs.pop("dflash_response_lengths", None)
+        target_kwargs.pop("dflash_reject_token_indices", None)
+
+        with torch.no_grad():
+            teacher_outputs = self.main_model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=False,
+                output_hidden_states=True,
+                return_dict=True,
+                **target_kwargs,
+            )
+            if teacher_outputs.hidden_states is None:
+                raise RuntimeError("Teacher model did not return hidden states required by DFLASH draft.")
+            target_hidden = self._extract_target_hidden(teacher_outputs.hidden_states)
+
+        # One anchor token plus `block_size` future-token predictions. This matches
+        # OPD's truncation rule, including the target-produced boundary token.
+        draft_block_size = self._get_block_size() + 1
+        anchor_positions, segment_lens, row_starts, block_keep_mask, valid_seq_lens = self._build_opd_anchor_plan(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            prompt_lengths=prompt_lengths,
+            response_lengths=response_lengths,
+            reject_token_indices=reject_token_indices,
+            draft_block_size=draft_block_size,
+        )
+
+        noise_embedding = self._create_noise_embedding_for_anchors(
+            input_ids=input_ids,
+            anchor_positions=anchor_positions,
+            block_keep_mask=block_keep_mask,
+            block_size=draft_block_size,
+        )
+        batch_size, seq_len = input_ids.shape
+        context_position_ids = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(batch_size, -1)
+        draft_position_ids = self._create_position_ids_for_anchors(anchor_positions, block_size=draft_block_size)
+        full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
+
+        attn_impl = getattr(getattr(self.draft_model, "config", None), "_attn_implementation", None)
+        if attn_impl == "flex_attention":
+            draft_attention_mask = create_dflash_block_mask(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                seq_len=seq_len,
+                block_size=draft_block_size,
+                device=input_ids.device,
+            )
+        else:
+            draft_attention_mask = create_dflash_sdpa_mask(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                seq_len=seq_len,
+                block_size=draft_block_size,
+                device=input_ids.device,
+            )
+
+        draft_outputs = self.draft_model(
+            position_ids=full_position_ids,
+            attention_mask=draft_attention_mask,
+            noise_embedding=noise_embedding,
+            target_hidden=target_hidden,
+            use_cache=False,
+        )
+        draft_hidden = draft_outputs[0] if isinstance(draft_outputs, tuple) else draft_outputs
+        if hasattr(draft_hidden, "last_hidden_state"):
+            draft_hidden = draft_hidden.last_hidden_state
+
+        output_embeddings = self.get_output_embeddings()
+        if output_embeddings is None:
+            raise RuntimeError("Main model output embeddings are required for composed DFLASH student logits.")
+
+        logits = output_embeddings(draft_hidden)
+        log_probs_by_seq = logits.new_zeros((batch_size, seq_len), dtype=torch.float32)
+
+        for block_offset in range(1, draft_block_size):
+            active_blocks = block_keep_mask & (segment_lens >= block_offset)
+            if not bool(active_blocks.any()):
+                continue
+            block_indices = torch.nonzero(active_blocks, as_tuple=False)
+            batch_indices = block_indices[:, 0]
+            anchor_block_indices = block_indices[:, 1]
+            row_indices = row_starts[batch_indices, anchor_block_indices] + (block_offset - 1)
+            label_indices = row_indices + 1
+            in_bounds = label_indices < valid_seq_lens[batch_indices]
+            if not bool(in_bounds.any()):
+                continue
+            batch_indices = batch_indices[in_bounds]
+            anchor_block_indices = anchor_block_indices[in_bounds]
+            row_indices = row_indices[in_bounds]
+            label_indices = label_indices[in_bounds]
+            flat_draft_indices = anchor_block_indices * draft_block_size + block_offset
+            selected_logits = logits[batch_indices, flat_draft_indices, :]
+            selected_labels = input_ids[batch_indices, label_indices]
+            selected_log_probs = F.log_softmax(selected_logits.float(), dim=-1).gather(
+                dim=-1, index=selected_labels.unsqueeze(-1)
+            ).squeeze(-1)
+            log_probs_by_seq[batch_indices, row_indices] = selected_log_probs
+
+        return DFlashStudentOutput(log_probs=log_probs_by_seq)
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -182,10 +523,28 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         use_cache: Optional[bool] = False,
         output_hidden_states: Optional[bool] = False,
         return_dict: Optional[bool] = True,
+        dflash_prompt_lengths: Optional[torch.LongTensor] = None,
+        dflash_response_lengths: Optional[torch.LongTensor] = None,
+        dflash_reject_token_indices: Optional[torch.LongTensor] = None,
         **kwargs,
     ):
         if input_ids is None and inputs_embeds is None:
             raise ValueError("ComposedDFlashStudentForCausalLM requires either input_ids or inputs_embeds.")
+
+        if dflash_reject_token_indices is not None:
+            if dflash_prompt_lengths is None or dflash_response_lengths is None:
+                raise ValueError("DFLASH OPD requires prompt and response lengths with reject-token indices.")
+            if input_ids is None:
+                raise ValueError("DFLASH OPD path requires input_ids.")
+            return self._forward_opd(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                prompt_lengths=dflash_prompt_lengths,
+                response_lengths=dflash_response_lengths,
+                reject_token_indices=dflash_reject_token_indices,
+                **kwargs,
+            )
 
         # Forward the teacher under no_grad to produce DFLASH context features.
         with torch.no_grad():

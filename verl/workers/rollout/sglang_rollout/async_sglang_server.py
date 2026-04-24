@@ -534,6 +534,11 @@ class SGLangHttpServer:
                 )
 
         extra_fields = {"global_steps": self.global_steps}
+        dflash_reject_token_mask = meta_info.get("dflash_reject_token_mask")
+        if dflash_reject_token_mask is not None:
+            extra_fields["dflash_reject_token_indices"] = [
+                idx for idx, is_reject in enumerate(dflash_reject_token_mask[: len(token_ids)]) if bool(is_reject)
+            ]
         if prompt_logprobs is not None:
             _extract_prompt_logprobs_sglang(
                 meta_info=meta_info,
