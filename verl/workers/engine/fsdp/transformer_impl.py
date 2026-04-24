@@ -1060,6 +1060,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "dflash_prompt_lengths": prompt_lengths,
             "dflash_response_lengths": response_lengths,
             "dflash_reject_token_indices": reject_tensor,
+            "dflash_calculate_entropy": tu.get_non_tensor_data(
+                data=micro_batch, key="calculate_entropy", default=False
+            ),
         }
         return model_inputs, {"dflash_opd": True}
 
@@ -1210,19 +1213,29 @@ class FSDPEngineWithLMHead(FSDPEngine):
         if output_args.get("dflash_opd", False):
             if not hasattr(output, "dflash_log_probs"):
                 raise RuntimeError("Composed DFLASH OPD forward did not return dflash_log_probs.")
-            log_probs = output.dflash_log_probs
-            input_ids = micro_batch["input_ids"]
-            if input_ids.is_nested:
-                seq_lens = input_ids.offsets().diff()
-                values = torch.cat([log_probs[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0)
-                log_probs = torch.nested.nested_tensor_from_jagged(values, input_ids.offsets())
-            else:
+
+            def format_dflash_sequence_output(sequence_output: torch.Tensor) -> torch.Tensor:
+                input_ids = micro_batch["input_ids"]
+                if input_ids.is_nested:
+                    seq_lens = input_ids.offsets().diff()
+                    values = torch.cat(
+                        [sequence_output[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0
+                    )
+                    return torch.nested.nested_tensor_from_jagged(values, input_ids.offsets())
+
                 attention_mask = micro_batch["attention_mask"]
                 seq_lens = attention_mask.sum(dim=1).to(torch.long)
-                log_probs = torch.cat(
-                    [log_probs[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0
+                return torch.cat(
+                    [sequence_output[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0
                 )
-            return {"log_probs": log_probs}
+
+            model_output = {"log_probs": format_dflash_sequence_output(output.dflash_log_probs)}
+            calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+            if calculate_entropy:
+                if getattr(output, "dflash_entropy", None) is None:
+                    raise RuntimeError("Composed DFLASH OPD forward did not return dflash_entropy.")
+                model_output["entropy"] = format_dflash_sequence_output(output.dflash_entropy)
+            return model_output
 
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)

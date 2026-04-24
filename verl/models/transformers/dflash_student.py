@@ -122,8 +122,9 @@ def create_dflash_block_mask(
 
 
 class DFlashStudentOutput:
-    def __init__(self, log_probs: torch.Tensor):
+    def __init__(self, log_probs: torch.Tensor, entropy: Optional[torch.Tensor] = None):
         self.dflash_log_probs = log_probs
+        self.dflash_entropy = entropy
         self.logits = None
 
 
@@ -415,6 +416,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         prompt_lengths: torch.LongTensor,
         response_lengths: torch.LongTensor,
         reject_token_indices: torch.LongTensor,
+        calculate_entropy: bool = False,
         **kwargs,
     ) -> DFlashStudentOutput:
         if input_ids.dim() != 2:
@@ -424,6 +426,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         target_kwargs.pop("dflash_prompt_lengths", None)
         target_kwargs.pop("dflash_response_lengths", None)
         target_kwargs.pop("dflash_reject_token_indices", None)
+        target_kwargs.pop("dflash_calculate_entropy", None)
 
         with torch.no_grad():
             teacher_outputs = self.main_model(
@@ -498,6 +501,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
 
         logits = output_embeddings(draft_hidden)
         log_probs_by_seq = logits.new_zeros((batch_size, seq_len), dtype=torch.float32)
+        entropy_by_seq = logits.new_zeros((batch_size, seq_len), dtype=torch.float32) if calculate_entropy else None
 
         for block_offset in range(1, draft_block_size):
             active_blocks = block_keep_mask & (segment_lens >= block_offset)
@@ -518,12 +522,14 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
             flat_draft_indices = anchor_block_indices * draft_block_size + block_offset
             selected_logits = logits[batch_indices, flat_draft_indices, :]
             selected_labels = input_ids[batch_indices, label_indices]
-            selected_log_probs = F.log_softmax(selected_logits.float(), dim=-1).gather(
-                dim=-1, index=selected_labels.unsqueeze(-1)
-            ).squeeze(-1)
+            selected_log_probs_all = F.log_softmax(selected_logits.float(), dim=-1)
+            selected_log_probs = selected_log_probs_all.gather(dim=-1, index=selected_labels.unsqueeze(-1)).squeeze(-1)
             log_probs_by_seq[batch_indices, row_indices] = selected_log_probs
+            if entropy_by_seq is not None:
+                selected_entropy = -(selected_log_probs_all.exp() * selected_log_probs_all).sum(dim=-1)
+                entropy_by_seq[batch_indices, row_indices] = selected_entropy
 
-        return DFlashStudentOutput(log_probs=log_probs_by_seq)
+        return DFlashStudentOutput(log_probs=log_probs_by_seq, entropy=entropy_by_seq)
 
     def forward(
         self,
@@ -538,6 +544,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         dflash_prompt_lengths: Optional[torch.LongTensor] = None,
         dflash_response_lengths: Optional[torch.LongTensor] = None,
         dflash_reject_token_indices: Optional[torch.LongTensor] = None,
+        dflash_calculate_entropy: bool = False,
         **kwargs,
     ):
         if input_ids is None and inputs_embeds is None:
@@ -555,6 +562,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 prompt_lengths=dflash_prompt_lengths,
                 response_lengths=dflash_response_lengths,
                 reject_token_indices=dflash_reject_token_indices,
+                calculate_entropy=bool(dflash_calculate_entropy),
                 **kwargs,
             )
 
