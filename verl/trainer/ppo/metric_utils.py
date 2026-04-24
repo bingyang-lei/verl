@@ -100,22 +100,16 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
 
     Returns:
         A dictionary of metrics including:
-            - critic/score/mean, max, min: Statistics about sequence scores
-            - critic/rewards/mean, max, min: Statistics about sequence rewards
-            - critic/advantages/mean, max, min: Statistics about advantages
-            - critic/returns/mean, max, min: Statistics about returns
+            - critic/score/mean, max, min: Statistics about sequence scores (if use_critic=True)
+            - critic/rewards/mean, max, min: Statistics about sequence rewards (if use_critic=True)
+            - critic/advantages/mean, max, min: Statistics about advantages (if use_critic=True)
+            - critic/returns/mean, max, min: Statistics about returns (if use_critic=True)
             - critic/values/mean, max, min: Statistics about critic values (if use_critic=True)
             - critic/vf_explained_var: Explained variance of the value function (if use_critic=True)
             - response_length/mean, max, min, clip_ratio: Statistics about response lengths
             - prompt_length/mean, max, min, clip_ratio: Statistics about prompt lengths
             - num_turns/mean, max, min: Statistics about the number of multi-turn conversations
     """
-    sequence_score = batch.batch["token_level_scores"].sum(-1)
-    sequence_reward = batch.batch["token_level_rewards"].sum(-1)
-
-    advantages = batch.batch["advantages"]
-    returns = batch.batch["returns"]
-
     max_prompt_length = batch.batch["prompts"].shape[-1]
     max_response_length = batch.batch["responses"].shape[-1]
 
@@ -127,44 +121,6 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
 
     aborted_mask = (response_length == 0).bool()
     non_aborted_mask = ~aborted_mask
-
-    non_aborted_sequence_score = sequence_score[non_aborted_mask]
-    non_aborted_sequence_reward = sequence_reward[non_aborted_mask]
-
-    if non_aborted_sequence_score.numel() > 0:
-        score_mean = torch.mean(non_aborted_sequence_score).detach().item()
-        score_max = torch.max(non_aborted_sequence_score).detach().item()
-        score_min = torch.min(non_aborted_sequence_score).detach().item()
-    else:
-        logger.warning("All samples are aborted, returning default score metrics")
-        score_mean = score_max = score_min = float("nan")
-
-    if non_aborted_sequence_reward.numel() > 0:
-        reward_mean = torch.mean(non_aborted_sequence_reward).detach().item()
-        reward_max = torch.max(non_aborted_sequence_reward).detach().item()
-        reward_min = torch.min(non_aborted_sequence_reward).detach().item()
-    else:
-        logger.warning("All samples are aborted, returning default reward metrics")
-        reward_mean = reward_max = reward_min = float("nan")
-
-    valid_adv = torch.masked_select(advantages, response_mask)
-    valid_returns = torch.masked_select(returns, response_mask)
-
-    if valid_adv.numel() > 0:
-        adv_mean = torch.mean(valid_adv).detach().item()
-        adv_max = torch.max(valid_adv).detach().item()
-        adv_min = torch.min(valid_adv).detach().item()
-    else:
-        logger.warning("Response mask is all False, returning default advantage metrics")
-        adv_mean = adv_max = adv_min = float("nan")
-
-    if valid_returns.numel() > 0:
-        returns_mean = torch.mean(valid_returns).detach().item()
-        returns_max = torch.max(valid_returns).detach().item()
-        returns_min = torch.min(valid_returns).detach().item()
-    else:
-        logger.warning("Response mask is all False, returning default return metrics")
-        returns_mean = returns_max = returns_min = float("nan")
 
     # Aborted samples and non-aborted response length statistics
     # response_length_non_aborted/*: statistics computed on non-aborted samples only
@@ -185,7 +141,52 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         non_aborted_response_length_min = float("nan")
         non_aborted_response_length_clip_ratio = float("nan")
 
+    critic_metrics = {}
     if use_critic:
+        sequence_score = batch.batch["token_level_scores"].sum(-1)
+        sequence_reward = batch.batch["token_level_rewards"].sum(-1)
+
+        advantages = batch.batch["advantages"]
+        returns = batch.batch["returns"]
+
+        non_aborted_sequence_score = sequence_score[non_aborted_mask]
+        non_aborted_sequence_reward = sequence_reward[non_aborted_mask]
+
+        if non_aborted_sequence_score.numel() > 0:
+            score_mean = torch.mean(non_aborted_sequence_score).detach().item()
+            score_max = torch.max(non_aborted_sequence_score).detach().item()
+            score_min = torch.min(non_aborted_sequence_score).detach().item()
+        else:
+            logger.warning("All samples are aborted, returning default score metrics")
+            score_mean = score_max = score_min = float("nan")
+
+        if non_aborted_sequence_reward.numel() > 0:
+            reward_mean = torch.mean(non_aborted_sequence_reward).detach().item()
+            reward_max = torch.max(non_aborted_sequence_reward).detach().item()
+            reward_min = torch.min(non_aborted_sequence_reward).detach().item()
+        else:
+            logger.warning("All samples are aborted, returning default reward metrics")
+            reward_mean = reward_max = reward_min = float("nan")
+
+        valid_adv = torch.masked_select(advantages, response_mask)
+        valid_returns = torch.masked_select(returns, response_mask)
+
+        if valid_adv.numel() > 0:
+            adv_mean = torch.mean(valid_adv).detach().item()
+            adv_max = torch.max(valid_adv).detach().item()
+            adv_min = torch.min(valid_adv).detach().item()
+        else:
+            logger.warning("Response mask is all False, returning default advantage metrics")
+            adv_mean = adv_max = adv_min = float("nan")
+
+        if valid_returns.numel() > 0:
+            returns_mean = torch.mean(valid_returns).detach().item()
+            returns_max = torch.max(valid_returns).detach().item()
+            returns_min = torch.min(valid_returns).detach().item()
+        else:
+            logger.warning("Response mask is all False, returning default return metrics")
+            returns_mean = returns_max = returns_min = float("nan")
+
         values = batch.batch["values"]
         valid_values = torch.masked_select(values, response_mask)
         if valid_returns.numel() > 0 and valid_values.numel() > 0:
@@ -208,27 +209,31 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
                 # vf explained var
                 "critic/vf_explained_var": float("nan"),
             }
-    else:
-        critic_value_metrics = {}
+
+        critic_metrics.update(
+            {
+                # score
+                "critic/score/mean": score_mean,
+                "critic/score/max": score_max,
+                "critic/score/min": score_min,
+                # reward
+                "critic/rewards/mean": reward_mean,
+                "critic/rewards/max": reward_max,
+                "critic/rewards/min": reward_min,
+                # adv
+                "critic/advantages/mean": adv_mean,
+                "critic/advantages/max": adv_max,
+                "critic/advantages/min": adv_min,
+                # returns
+                "critic/returns/mean": returns_mean,
+                "critic/returns/max": returns_max,
+                "critic/returns/min": returns_min,
+                **critic_value_metrics,
+            }
+        )
 
     metrics = {
-        # score
-        "critic/score/mean": score_mean,
-        "critic/score/max": score_max,
-        "critic/score/min": score_min,
-        # reward
-        "critic/rewards/mean": reward_mean,
-        "critic/rewards/max": reward_max,
-        "critic/rewards/min": reward_min,
-        # adv
-        "critic/advantages/mean": adv_mean,
-        "critic/advantages/max": adv_max,
-        "critic/advantages/min": adv_min,
-        # returns
-        "critic/returns/mean": returns_mean,
-        "critic/returns/max": returns_max,
-        "critic/returns/min": returns_min,
-        **critic_value_metrics,
+        **critic_metrics,
         # response length
         "response_length/mean": torch.mean(response_length).detach().item(),
         "response_length/max": torch.max(response_length).detach().item(),
