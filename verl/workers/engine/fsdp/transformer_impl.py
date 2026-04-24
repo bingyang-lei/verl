@@ -968,6 +968,28 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 normalized.append([int(item)])
         return normalized
 
+    @staticmethod
+    def _nested_to_padded_tensor_no_kernel(nested_tensor: torch.Tensor, padding: int, output_size: tuple[int, ...]):
+        """Pad jagged nested tensors without calling aten::to_padded_tensor.
+
+        Some PyTorch builds do not provide the CUDA kernel for
+        torch.nested.to_padded_tensor. The DFLASH OPD path needs padded tensors
+        before calling the target model, so use unbind + copy instead.
+        """
+        parts = list(nested_tensor.unbind())
+        if len(parts) == 0:
+            raise ValueError("Cannot pad an empty nested tensor.")
+
+        output = parts[0].new_full(output_size, padding)
+        for i, part in enumerate(parts):
+            if part.dim() == 1:
+                output[i, : part.shape[0]] = part
+            elif part.dim() == 2:
+                output[i, : part.shape[0], : part.shape[1]] = part
+            else:
+                raise NotImplementedError(f"Unsupported nested tensor part dim for DFLASH OPD: {part.dim()}.")
+        return output
+
     def _prepare_composed_dflash_inputs(self, micro_batch: TensorDict):
         pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
         input_ids = micro_batch["input_ids"]
@@ -980,18 +1002,18 @@ class FSDPEngineWithLMHead(FSDPEngine):
             batch_size = micro_batch.batch_size[0]
             seq_lengths = input_ids.offsets().diff()
             max_seq_len = int(seq_lengths.max().item())
-            input_ids = torch.nested.to_padded_tensor(
+            input_ids = self._nested_to_padded_tensor_no_kernel(
                 input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
             )
-            attention_mask = torch.nested.to_padded_tensor(
+            attention_mask = self._nested_to_padded_tensor_no_kernel(
                 attention_mask, padding=0, output_size=(batch_size, max_seq_len)
             )
             if position_ids.dim() == 3:
-                position_ids = torch.nested.to_padded_tensor(
+                position_ids = self._nested_to_padded_tensor_no_kernel(
                     position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
                 ).transpose(0, 1)
             else:
-                position_ids = torch.nested.to_padded_tensor(
+                position_ids = self._nested_to_padded_tensor_no_kernel(
                     position_ids, padding=0, output_size=(batch_size, max_seq_len)
                 )
         else:
