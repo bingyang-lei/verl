@@ -19,7 +19,7 @@ import logging
 import multiprocessing as mp
 import os
 from dataclasses import asdict
-from typing import Generator
+from typing import Generator, Optional
 
 import ray
 import sglang.srt.entrypoints.engine
@@ -48,6 +48,69 @@ from verl.workers.rollout.sglang_rollout.utils import (
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+async def _update_weights_with_optional_draft_flag(
+    *,
+    engine,
+    params_batch: list[tuple[str, torch.Tensor]],
+    device_mesh_key: str,
+    device_mesh: DeviceMesh,
+    load_format: Optional[str] = None,
+    disable_draft_model: Optional[bool] = None,
+):
+    """SGLang weight update that can optionally target draft/target worker."""
+    infer_tp_size = device_mesh[device_mesh_key].mesh.size()[0]
+    infer_tp_rank = device_mesh[device_mesh_key].get_local_rank()
+    from sglang.srt.model_executor.model_runner import LocalSerializedTensor
+    from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+    monkey_patch_torch_reductions()
+
+    named_tensors_batch = [
+        (
+            name,
+            MultiprocessingSerializer.serialize(_preprocess_tensor_for_update_weights(tensor.detach())),
+        )
+        for name, tensor in params_batch
+    ]
+
+    if infer_tp_rank == 0:
+        gathered_serialized_batches = [None for _ in range(infer_tp_size)]
+    else:
+        gathered_serialized_batches = None
+
+    torch.distributed.gather_object(
+        obj=named_tensors_batch,
+        object_gather_list=gathered_serialized_batches,
+        dst=device_mesh[device_mesh_key].mesh.tolist()[0],
+        group=device_mesh[device_mesh_key].get_group(),
+    )
+
+    if infer_tp_rank == 0:
+        logical_tensors = zip(*gathered_serialized_batches, strict=True)
+        named_tensors = [
+            (
+                tensor_group[0][0],
+                LocalSerializedTensor(values=[rank_part[1] for rank_part in tensor_group]),
+            )
+            for tensor_group in logical_tensors
+        ]
+
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+
+        request_kwargs = {
+            "serialized_named_tensors": [MultiprocessingSerializer.serialize(named_tensors) for _ in range(infer_tp_size)],
+            "load_format": load_format,
+        }
+        if (
+            disable_draft_model is not None
+            and "disable_draft_model" in getattr(UpdateWeightsFromTensorReqInput, "__dataclass_fields__", {})
+        ):
+            request_kwargs["disable_draft_model"] = disable_draft_model
+
+        update_weights_request = UpdateWeightsFromTensorReqInput(**request_kwargs)
+        return await engine.update_weights_from_tensor(update_weights_request)
 
 
 # patch to avoid issue https://github.com/sgl-project/sglang/issues/6723
@@ -142,6 +205,35 @@ class ServerAdapter(BaseRollout):
         # Set by engine_workers.update_weights() when lora.merge=False.
         self.sleep_level = 2
 
+    @staticmethod
+    def _map_dflash_draft_weight_name(weight_name: str) -> Optional[str]:
+        normalized_name = weight_name
+        # Remove common distributed wrappers first.
+        while normalized_name.startswith(("_fsdp_wrapped_module.", "module.")):
+            if normalized_name.startswith("_fsdp_wrapped_module."):
+                normalized_name = normalized_name[len("_fsdp_wrapped_module.") :]
+            elif normalized_name.startswith("module."):
+                normalized_name = normalized_name[len("module.") :]
+
+        if normalized_name.startswith("draft_model."):
+            return normalized_name[len("draft_model.") :]
+
+        draft_marker = ".draft_model."
+        marker_idx = normalized_name.find(draft_marker)
+        if marker_idx >= 0:
+            return normalized_name[marker_idx + len(draft_marker) :]
+
+        return None
+
+    def _iter_dflash_draft_weights(
+        self, weights: Generator[tuple[str, torch.Tensor], None, None]
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        for name, tensor in weights:
+            mapped_name = self._map_dflash_draft_weight_name(name)
+            if mapped_name is None:
+                continue
+            yield mapped_name, tensor
+
     async def _init_server_adapter(self):
         if self._engine is not None:
             return
@@ -220,6 +312,10 @@ class ServerAdapter(BaseRollout):
         await self._init_server_adapter()
 
         peft_config, base_sync_done = kwargs.get("peft_config", None), kwargs.get("base_sync_done", False)
+        dflash_draft_only = bool(kwargs.get("dflash_draft_only", False))
+        if dflash_draft_only and peft_config is not None:
+            raise ValueError("dflash_draft_only sync is not compatible with LoRA adapter sync.")
+
         if peft_config and base_sync_done:
             if self.device_mesh["infer_tp"].get_local_rank() == 0:
                 # unload lora
@@ -241,6 +337,9 @@ class ServerAdapter(BaseRollout):
                 await self._engine.load_lora_adapter_from_tensor(req)
         else:
             update_weights_bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
+            if dflash_draft_only:
+                weights = self._iter_dflash_draft_weights(weights)
+
             if self.config.get("quantization", None) == "fp8":
                 from verl.utils.sglang.sglang_fp8_utils import SGLangFP8QuantizerHelper
 
@@ -253,12 +352,29 @@ class ServerAdapter(BaseRollout):
             else:
                 weights = weights
 
+            updated_tensor_count = 0
             async for params_batch in get_named_tensor_buckets(weights, update_weights_bucket_bytes):
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=params_batch,
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
+                updated_tensor_count += len(params_batch)
+                if dflash_draft_only:
+                    await _update_weights_with_optional_draft_flag(
+                        engine=self._engine,
+                        params_batch=params_batch,
+                        device_mesh_key="infer_tp",
+                        device_mesh=self.device_mesh,
+                        disable_draft_model=False,
+                    )
+                else:
+                    await sgl_update_weights(
+                        engine=self._engine,
+                        params_batch=params_batch,
+                        device_mesh_key="infer_tp",
+                        device_mesh=self.device_mesh,
+                    )
+
+            if dflash_draft_only and updated_tensor_count == 0:
+                raise RuntimeError(
+                    "dflash_draft_only sync found no draft_model tensors. "
+                    "Check actor weight names and composed student configuration."
                 )
 
         if self.device_mesh["infer_tp"].get_local_rank() == 0:

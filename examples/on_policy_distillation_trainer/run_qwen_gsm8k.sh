@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
+unset RAY_ADDRESS
+pkill -9 ray
+export RAY_ADDRESS=local
 set -xeuo pipefail
 
 ############################ Quick Config ############################
+cd /mnt/shared-storage-user/leihaodi/opd/verl
+# source /mnt/shared-storage-user/p1-shared/leihaodi/miniconda3/bin/activate verl
+ROLLOUT_NAME="sglang" # sglang or vllm
 
-ROLLOUT_NAME="vllm" # sglang or vllm
+MAIN_MODEL_PATH="/mnt/shared-storage-user/p1-shared/Qwen/Qwen3-4B"
+DRAFT_MODEL_PATH="/mnt/shared-storage-user/leihaodi/imo/SpecForge/outputs/qwen3-4b-dflash_data/epoch_5_step_295000"
+TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl"
+TEST_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_test_benchmarks_user_prompt.jsonl"
 
-FAMILY="Qwen"
-STUDENT_MODEL=Qwen2.5-0.5B
-TEACHER_MODEL=Qwen2.5-3B-Instruct
+STUDENT_MODEL="Qwen3-4B-dflash"
+TEACHER_MODEL="Qwen3-4B"
+TEACHER_MODEL_PATH="$MAIN_MODEL_PATH"
 
 # USE_POLICY_GRADIENT=False
 # DISTILLATION_LOSS_MODE="k3"
@@ -23,15 +32,15 @@ DISTILLATION_LOG_PROB_MIN_CLAMP=-10.0
 
 PROJECT_NAME='verl_on_policy_distillation_example_gsm8k'
 
-MAX_PROMPT=256
-MAX_RESPONSE_LENGTH=512
+MAX_PROMPT=512
+MAX_RESPONSE_LENGTH=4096
 MAX_NUM_TOKENS=$(( MAX_PROMPT + MAX_RESPONSE_LENGTH + 1 ))
-TRAIN_PROMPT_BSZ=128
+TRAIN_PROMPT_BSZ=32
 STUDENT_MICRO_BATCH_SIZE_PER_GPU=2
 STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT + MAX_RESPONSE_LENGTH) ))
 USE_DYNAMIC_BSZ=True
 
-STUDENT_WORLD_SIZE=2
+STUDENT_WORLD_SIZE=4
 
 TEACHER_WORLD_SIZE=4
 
@@ -41,13 +50,14 @@ EXP_NAME="fsdp/student-${STUDENT_MODEL}/teacher-${TEACHER_MODEL}/loss-${DISTILLA
 
 ENFORCE_EAGER=True # true for faster debugging
 
+# Log to local wandb directory without syncing to wandb cloud.
+export WANDB_MODE=offline
+export WANDB_DIR=${WANDB_DIR:-"./wandb_offline"}
+
 ############################ Paths ############################
 
-gsm8k_train_path=$DATA_PATH/gsm8k/train.parquet
-gsm8k_test_path=$DATA_PATH/gsm8k/test.parquet
-
-TRAIN_FILES="['$gsm8k_train_path']"
-TEST_FILES="['$gsm8k_test_path']"
+TRAIN_FILES="['$TRAIN_JSONL']"
+TEST_FILES="['$TEST_JSONL']"
 
 ############################ Parameter Groups ############################
 
@@ -59,15 +69,20 @@ DATA=(
     data.train_batch_size=$TRAIN_PROMPT_BSZ
     data.filter_overlong_prompts=True
     data.truncation='error'
-    data.shuffle=False
+    data.shuffle=True
 )
 
 MODEL=(
-    actor_rollout_ref.model.path="${FAMILY}/${STUDENT_MODEL}"
+    actor_rollout_ref.model.path="$MAIN_MODEL_PATH"
+    actor_rollout_ref.model.trust_remote_code=True
+    +actor_rollout_ref.model.override_config.verl_composed_dflash_student=True
+    +actor_rollout_ref.model.override_config.verl_dflash_main_model_path="$MAIN_MODEL_PATH"
+    +actor_rollout_ref.model.override_config.verl_dflash_draft_model_path="$DRAFT_MODEL_PATH"
     actor_rollout_ref.model.enable_gradient_checkpointing=True
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=$USE_FUSED_KERNELS
     actor_rollout_ref.actor.use_torch_compile=True
+    actor_rollout_ref.actor.use_kl_loss=False
     actor_rollout_ref.rollout.enforce_eager=$ENFORCE_EAGER
 )
 
@@ -75,7 +90,7 @@ DISTILLATION=(
     distillation.enabled=True
     distillation.n_gpus_per_node=$TEACHER_WORLD_SIZE
     distillation.nnodes=1
-    distillation.teacher_models.teacher_model.model_path="${FAMILY}/${TEACHER_MODEL}"
+    distillation.teacher_models.teacher_model.model_path="$TEACHER_MODEL_PATH"
     distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=1
     distillation.teacher_models.teacher_model.inference.name=$ROLLOUT_NAME
     distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.3
@@ -108,12 +123,19 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=$USE_DYNAMIC_BSZ
     actor_rollout_ref.rollout.tensor_model_parallel_size=1
     actor_rollout_ref.rollout.name=$ROLLOUT_NAME
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.3
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.8
     actor_rollout_ref.rollout.calculate_log_probs=False
     actor_rollout_ref.rollout.max_model_len=$MAX_NUM_TOKENS
     actor_rollout_ref.rollout.max_num_batched_tokens=$MAX_NUM_TOKENS
     actor_rollout_ref.rollout.max_num_seqs=$MAX_NUM_TOKENS
     actor_rollout_ref.rollout.n=1
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_algorithm=DFLASH
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_draft_model_path="$DRAFT_MODEL_PATH"
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.tp_size=1
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.dtype=bfloat16
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=fa3
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.mem_fraction_static=0.3
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.trust_remote_code=True
 )
 
 ALGORITHM=(
@@ -128,8 +150,8 @@ TRAINER=(
     trainer.n_gpus_per_node=$STUDENT_WORLD_SIZE
     trainer.nnodes=1
     trainer.save_freq=200
-    trainer.test_freq=5
-    trainer.total_epochs=15
+    trainer.test_freq=-1
+    trainer.total_epochs=3
     trainer.val_before_train=False
     trainer.resume_mode=disable
     trainer.log_val_generations=5

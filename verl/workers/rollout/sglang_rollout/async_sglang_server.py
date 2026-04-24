@@ -312,32 +312,37 @@ class SGLangHttpServer:
         sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
         os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
         server_args = ServerArgs(**args)
-        # For SGLang main branch or version >= 0.5.10
-        # The latest main branch of SGLang has wrapped the _launch_subprocesses function inside the Engine class
-        if version.parse(sglang.__version__) >= version.parse("0.5.10"):
-            from sglang.srt.entrypoints.http_server import Engine
+        # Prefer symbol-based compatibility over version checks since some forks
+        # move `_launch_subprocesses` into `Engine` without bumping `__version__`.
+        from sglang.srt.entrypoints import http_server as sglang_http_server
 
-            self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = Engine._launch_subprocesses(
-                server_args=server_args,
-                init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
-                run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
-                run_detokenizer_process_func=sglang.srt.entrypoints.engine.run_detokenizer_process,
-            )
-        elif version.parse(sglang.__version__) >= version.parse("0.5.7"):
-            from sglang.srt.entrypoints.http_server import _launch_subprocesses
-
-            self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = _launch_subprocesses(
+        engine_cls = getattr(sglang_http_server, "Engine", None)
+        if engine_cls is not None and hasattr(engine_cls, "_launch_subprocesses"):
+            self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = engine_cls._launch_subprocesses(
                 server_args=server_args,
                 init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
                 run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
                 run_detokenizer_process_func=sglang.srt.entrypoints.engine.run_detokenizer_process,
             )
         else:
-            from sglang.srt.entrypoints.http_server import _launch_subprocesses
+            launch_subprocesses = getattr(sglang_http_server, "_launch_subprocesses", None)
+            if launch_subprocesses is None:
+                raise ImportError(
+                    "Unable to locate SGLang subprocess launcher. Expected either "
+                    "`Engine._launch_subprocesses` or module-level `_launch_subprocesses`."
+                )
 
-            self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = _launch_subprocesses(
-                server_args=server_args
-            )
+            if version.parse(sglang.__version__) >= version.parse("0.5.7"):
+                self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = launch_subprocesses(
+                    server_args=server_args,
+                    init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
+                    run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
+                    run_detokenizer_process_func=sglang.srt.entrypoints.engine.run_detokenizer_process,
+                )
+            else:
+                self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = launch_subprocesses(
+                    server_args=server_args
+                )
 
         # In multi-node cases, non-zero rank nodes should not launch http server.
         if self.node_rank > 0:

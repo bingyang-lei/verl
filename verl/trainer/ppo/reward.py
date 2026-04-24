@@ -18,6 +18,8 @@ import multiprocessing
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
 
+import torch
+
 from verl import DataProto
 from verl.utils.reward_score import get_default_compute_score
 
@@ -155,7 +157,18 @@ def extract_reward(batch: DataProto):
     """
     Extract reward tensor and extra info from batch data.
     """
-    reward_tensor = batch.batch["rm_scores"]
+    if "rm_scores" in batch.batch.keys():
+        reward_tensor = batch.batch["rm_scores"]
+    else:
+        # Distillation-only training may disable task rewards entirely. In that case
+        # no reward loop / RM path populates rm_scores, but downstream PPO plumbing
+        # still expects a token-level reward tensor. Use an all-zero reward tensor so
+        # the policy-reward term becomes a no-op while distillation loss still trains.
+        if "response_mask" not in batch.batch.keys():
+            raise KeyError(
+                'Neither "rm_scores" nor "response_mask" found in batch; cannot construct fallback reward tensor.'
+            )
+        reward_tensor = torch.zeros_like(batch.batch["response_mask"], dtype=torch.float32)
     reward_extra_keys = batch.meta_info.get("reward_extra_keys", [])
     reward_extra_infos_dict = {key: batch.non_tensor_batch[key] for key in reward_extra_keys}
     return reward_tensor, reward_extra_infos_dict

@@ -846,8 +846,17 @@ class RayPPOTrainer:
 
         # infrastructure overview: https://verl.readthedocs.io/en/latest/advance/reward_loop.html#architecture-design
         # agent_reward_loop: streaming reward computation with actor rollout
-        # two conditions satisfied: (1) no reward model, or (2) reward model with extra resource pool
-        enable_agent_reward_loop = not self.use_rm or self.config.reward.reward_model.enable_resource_pool
+        # two conditions satisfied: (1) no reward model, or (2) reward model with extra resource pool.
+        #
+        # Distillation-only training may explicitly disable task rewards; in that case
+        # the rollout data may not contain reward_model/ground_truth fields at all, so
+        # reward loop should be skipped entirely.
+        use_task_rewards = True
+        if self.use_teacher_policy:
+            use_task_rewards = self.config.distillation.distillation_loss.use_task_rewards
+        enable_agent_reward_loop = (
+            not self.use_rm or self.config.reward.reward_model.enable_resource_pool
+        ) and use_task_rewards
 
         # if enable_agent_reward_loop, we directly pass reward_loop_workers to agent loop manager
         # to stream reward computation with actor rollout

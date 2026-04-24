@@ -212,6 +212,21 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
+    def _is_composed_dflash_student_enabled(self) -> bool:
+        return bool(getattr(self.model_config.hf_config, "verl_composed_dflash_student", False))
+
+    def _resolve_composed_dflash_paths(self) -> tuple[str, str]:
+        main_model_path = getattr(self.model_config.hf_config, "verl_dflash_main_model_path", None)
+        if main_model_path is None:
+            main_model_path = self.model_config.local_path
+
+        draft_model_path = getattr(self.model_config.hf_config, "verl_dflash_draft_model_path", None)
+        if not draft_model_path:
+            raise ValueError(
+                "Composed DFLASH student requires actor_rollout_ref.model.override_config.verl_dflash_draft_model_path."
+            )
+        return main_model_path, draft_model_path
+
     def _build_module(self):
         from verl.utils.model import get_hf_auto_model_class
         from verl.utils.torch_dtypes import PrecisionType
@@ -232,14 +247,25 @@ class FSDPEngine(BaseEngine):
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+                if self._is_composed_dflash_student_enabled():
+                    from verl.models.transformers.dflash_student import build_composed_dflash_student
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                    main_model_path, draft_model_path = self._resolve_composed_dflash_paths()
+                    module = build_composed_dflash_student(
+                        main_model_path=main_model_path,
+                        draft_model_path=draft_model_path,
+                        torch_dtype=torch_dtype,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                        config=self.model_config.hf_config,
+                    )
+                else:
+                    auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+                    module = auto_class.from_pretrained(
+                        pretrained_model_name_or_path=self.model_config.local_path,
+                        torch_dtype=torch_dtype,
+                        config=self.model_config.hf_config,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
             else:
                 from verl.utils.model import load_valuehead_model
 
@@ -364,6 +390,15 @@ class FSDPEngine(BaseEngine):
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
 
+            use_orig_params = self.engine_config.use_orig_params
+            if self._is_composed_dflash_student_enabled() and not use_orig_params:
+                if self.rank == 0:
+                    logger.info(
+                        "Enable FSDP use_orig_params=True for composed DFLASH student "
+                        "to support mixed frozen/trainable parameters."
+                    )
+                use_orig_params = True
+
             module = FSDP(
                 module,
                 param_init_fn=init_fn,
@@ -374,7 +409,7 @@ class FSDPEngine(BaseEngine):
                 sync_module_states=True,
                 device_mesh=self.device_mesh,
                 forward_prefetch=self.engine_config.forward_prefetch,
-                use_orig_params=self.engine_config.use_orig_params,
+                use_orig_params=use_orig_params,
                 cpu_offload=cpu_offload,
             )
         elif self.engine_config.strategy == "fsdp2":
@@ -425,7 +460,19 @@ class FSDPEngine(BaseEngine):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
+        params = list(module.parameters())
+        trainable_params = [param for param in params if param.requires_grad]
+        if not trainable_params:
+            raise ValueError("No trainable parameters found when constructing optimizer.")
+
+        if self.rank == 0 and len(trainable_params) != len(params):
+            logger.info(
+                "Optimizer will update %d/%d parameters with requires_grad=True.",
+                len(trainable_params),
+                len(params),
+            )
+
+        optimizer = build_optimizer(trainable_params, self.optimizer_config)
 
         return optimizer
 
@@ -526,6 +573,10 @@ class FSDPEngine(BaseEngine):
         # Apply QAT before FSDP wrapping (training only)
         if self._qat_enabled and not self.engine_config.forward_only:
             module = self._apply_qat(module)
+
+        self._trainable_param_names = {name for name, param in module.named_parameters() if param.requires_grad}
+        if not self.engine_config.forward_only and len(self._trainable_param_names) == 0:
+            raise ValueError("No trainable parameters found after model initialization.")
 
         # Synchronize all distributed processes before proceeding
         torch.distributed.barrier()
@@ -747,6 +798,7 @@ class FSDPEngine(BaseEngine):
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
+        trainable_only = kwargs.pop("trainable_only", False)
 
         load_fsdp_model_to_gpu(self.module)
 
@@ -772,6 +824,24 @@ class FSDPEngine(BaseEngine):
                     params = normalize_peft_param_name(params)
         else:
             params = self.module.state_dict()
+
+        if trainable_only:
+            trainable_param_names = getattr(self, "_trainable_param_names", None)
+            if trainable_param_names is None:
+                raise RuntimeError("trainable_only=True requires initialized _trainable_param_names.")
+
+            def _is_trainable_param_name(name: str) -> bool:
+                if name in trainable_param_names:
+                    return True
+                if name.startswith("_fsdp_wrapped_module."):
+                    return name[len("_fsdp_wrapped_module.") :] in trainable_param_names
+                if name.startswith("module."):
+                    return name[len("module.") :] in trainable_param_names
+                return False
+
+            params = {name: tensor for name, tensor in params.items() if _is_trainable_param_name(name)}
+            if len(params) == 0:
+                raise RuntimeError("No trainable parameters found for tensor sync.")
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 

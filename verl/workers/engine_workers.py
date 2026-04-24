@@ -672,10 +672,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         base weights before sync. The engine returns full HF-keyed params with
         peft_config=None, so the rollout receives a standard weight update.
         """
+        dflash_draft_only = bool(
+            getattr(getattr(self.actor.engine.model_config, "hf_config", None), "verl_composed_dflash_student", False)
+        )
 
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if self.config.rollout.checkpoint_engine.backend != "naive":
-            per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
+            per_tensor_param, _ = self.actor.engine.get_per_tensor_param(trainable_only=dflash_draft_only)
             await self.checkpoint_engine.send_weights(per_tensor_param)
             return
 
@@ -689,7 +692,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon, base_sync_done=True, trainable_only=dflash_draft_only
         )
 
         do_lora_base_sync = False
@@ -700,14 +703,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
         if do_lora_base_sync:
             per_tensor_param_base, peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon, base_sync_done=False
+                layered_summon=self.layered_summon, base_sync_done=False, trainable_only=dflash_draft_only
             )
             await self.rollout.update_weights(
-                per_tensor_param_base, peft_config=peft_config, base_sync_done=False, global_steps=global_steps
+                per_tensor_param_base,
+                peft_config=peft_config,
+                base_sync_done=False,
+                global_steps=global_steps,
+                dflash_draft_only=dflash_draft_only,
             )
 
         await self.rollout.update_weights(
-            per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
+            per_tensor_param,
+            peft_config=peft_config,
+            base_sync_done=True,
+            global_steps=global_steps,
+            dflash_draft_only=dflash_draft_only,
         )
 
         log_gpu_memory_usage("After update_weights", logger=logger)
