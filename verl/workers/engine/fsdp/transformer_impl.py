@@ -976,6 +976,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
         torch.nested.to_padded_tensor. The DFLASH OPD path needs padded tensors
         before calling the target model, so use unbind + copy instead.
         """
+        if not nested_tensor.is_nested:
+            slices = tuple(slice(0, min(size, nested_tensor.shape[dim])) for dim, size in enumerate(output_size))
+            output = nested_tensor.new_full(output_size, padding)
+            output[slices] = nested_tensor[slices]
+            return output
+
         parts = list(nested_tensor.unbind())
         if len(parts) == 0:
             raise ValueError("Cannot pad an empty nested tensor.")
@@ -1002,12 +1008,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
             batch_size = micro_batch.batch_size[0]
             seq_lengths = input_ids.offsets().diff()
             max_seq_len = int(seq_lengths.max().item())
+            device = input_ids.device
             input_ids = self._nested_to_padded_tensor_no_kernel(
                 input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
             )
-            attention_mask = self._nested_to_padded_tensor_no_kernel(
-                attention_mask, padding=0, output_size=(batch_size, max_seq_len)
-            )
+            attention_mask = torch.arange(max_seq_len, device=device).unsqueeze(0) < seq_lengths.unsqueeze(1)
+            attention_mask = attention_mask.to(dtype=torch.long)
             if position_ids.dim() == 3:
                 position_ids = self._nested_to_padded_tensor_no_kernel(
                     position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
