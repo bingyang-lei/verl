@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import json
 import logging
 import os
 import random
+import time
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -60,6 +63,17 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 DEFAULT_ROUTING_CACHE_SIZE = 10000
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _safe_experiment_path(experiment_name: Optional[str]) -> Path:
+    raw_name = experiment_name or os.environ.get("WANDB_NAME") or os.environ.get("EXP_NAME") or "unknown"
+    raw_name = str(raw_name).strip().lstrip("/\\") or "unknown"
+    parts = [part for part in Path(raw_name).parts if part not in ("", ".", "..")]
+    return Path(*parts) if parts else Path("unknown")
 
 
 @ray.remote
@@ -609,6 +623,115 @@ class AgentLoopWorker:
             outputs, input_non_tensor_batch=batch.non_tensor_batch, validate=batch.meta_info.get("validate", False)
         )
         return output
+
+    def write_sglang_case_log(
+        self,
+        batch: DataProto,
+        *,
+        experiment_name: Optional[str] = None,
+        global_steps: Optional[int] = None,
+        validate: bool = False,
+        batch_size: Optional[int] = None,
+        sample_positions: Optional[list[int]] = None,
+    ) -> None:
+        if self.rollout_config.name != "sglang" or os.environ.get("VERL_SGLANG_CASE_LOG", "1") == "0":
+            return
+        if len(batch) == 0:
+            return
+
+        try:
+            experiment_name = self._get_case_log_experiment_name(batch, experiment_name)
+            batch_size = batch_size if batch_size is not None else len(batch)
+            sample_positions = sample_positions or ([0] if len(batch) == 1 else [0, len(batch) - 1])
+            records = []
+            for local_idx, original_position in enumerate(sample_positions):
+                records.append(
+                    self._build_case_log_record(
+                        batch=batch,
+                        sample_idx=local_idx,
+                        sample_position="first" if original_position == 0 else "last",
+                        original_position=original_position,
+                        batch_size=batch_size,
+                        global_steps=global_steps,
+                        validate=validate,
+                    )
+                )
+
+            log_path = _repo_root() / "logs" / _safe_experiment_path(experiment_name) / "case.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fout:
+                try:
+                    import fcntl
+
+                    fcntl.flock(fout.fileno(), fcntl.LOCK_EX)
+                except ImportError:
+                    fcntl = None
+                for record in records:
+                    fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+                if fcntl is not None:
+                    fcntl.flock(fout.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            logger.exception("Failed to write SGLang rollout case log.")
+
+    def _get_case_log_experiment_name(
+        self, batch: DataProto, experiment_name: Optional[str] = None
+    ) -> Optional[str]:
+        if experiment_name:
+            return experiment_name
+        experiment_names = batch.non_tensor_batch.get("experiment_name")
+        if experiment_names is not None and len(experiment_names) > 0:
+            return experiment_names[0]
+        trace_experiment_name = getattr(getattr(self.rollout_config, "trace", None), "experiment_name", None)
+        if trace_experiment_name:
+            return trace_experiment_name
+        return OmegaConf.select(self.config, "trainer.experiment_name", default=None)
+
+    def _build_case_log_record(
+        self,
+        *,
+        batch: DataProto,
+        sample_idx: int,
+        sample_position: str,
+        original_position: int,
+        batch_size: int,
+        global_steps: Optional[int],
+        validate: bool,
+    ) -> dict[str, Any]:
+        prompt_ids = self._valid_prompt_ids(batch, sample_idx)
+        response_ids = self._valid_response_ids(batch, sample_idx)
+        return {
+            "timestamp": time.time(),
+            "global_steps": global_steps.item() if hasattr(global_steps, "item") else global_steps,
+            "validate": bool(validate),
+            "sample_position": sample_position,
+            "sample_index": original_position,
+            "dataset_index": self._get_optional_sample_value(batch, "index", sample_idx),
+            "uid": self._get_optional_sample_value(batch, "uid", sample_idx),
+            "batch_size": batch_size,
+            "prompt_token_len": len(prompt_ids),
+            "response_token_len": len(response_ids),
+            "prompt_text": self.tokenizer.decode(prompt_ids, skip_special_tokens=False),
+            "response_text": self.tokenizer.decode(response_ids, skip_special_tokens=False),
+        }
+
+    def _valid_prompt_ids(self, batch: DataProto, sample_idx: int) -> list[int]:
+        prompts = batch.batch["prompts"][sample_idx]
+        prompt_length = prompts.shape[-1]
+        prompt_mask = batch.batch["attention_mask"][sample_idx, :prompt_length].bool()
+        return prompts[prompt_mask].tolist()
+
+    def _valid_response_ids(self, batch: DataProto, sample_idx: int) -> list[int]:
+        responses = batch.batch["responses"][sample_idx]
+        prompt_length = batch.batch["prompts"].shape[-1]
+        response_attention_mask = batch.batch["attention_mask"][sample_idx, prompt_length:].bool()
+        return responses[response_attention_mask].tolist()
+
+    def _get_optional_sample_value(self, batch: DataProto, key: str, sample_idx: int) -> Any:
+        values = batch.non_tensor_batch.get(key)
+        if values is None or len(values) <= sample_idx:
+            return None
+        value = values[sample_idx]
+        return value.item() if hasattr(value, "item") else value
 
     async def _run_agent_loop(
         self,
@@ -1209,6 +1332,7 @@ class AgentLoopManager:
             ]
         )
         output = DataProto.concat(outputs)
+        await self._write_sglang_case_log(output, input_prompts=prompts)
 
         # calculate performance metrics
         metrics = [output.meta_info.pop("metrics") for output in outputs]  # List[List[Dict[str, str]]]
@@ -1216,6 +1340,60 @@ class AgentLoopManager:
 
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
         return output
+
+    async def _write_sglang_case_log(self, output: DataProto, input_prompts: DataProto) -> None:
+        if self.rollout_config.name != "sglang" or os.environ.get("VERL_SGLANG_CASE_LOG", "1") == "0":
+            return
+        if len(output) == 0 or not self.agent_loop_workers:
+            return
+
+        sample_positions = [0] if len(output) == 1 else [0, len(output) - 1]
+        try:
+            case_batch = self._build_case_log_batch(output, input_prompts, sample_positions)
+            experiment_name = OmegaConf.select(self.config, "trainer.experiment_name", default=None)
+            await self.agent_loop_workers[0].write_sglang_case_log.remote(
+                case_batch,
+                experiment_name=experiment_name,
+                global_steps=input_prompts.meta_info.get("global_steps"),
+                validate=input_prompts.meta_info.get("validate", False),
+                batch_size=len(output),
+                sample_positions=sample_positions,
+            )
+        except Exception:
+            logger.exception("Failed to dispatch SGLang rollout case log.")
+
+    def _build_case_log_batch(
+        self, output: DataProto, input_prompts: DataProto, sample_positions: list[int]
+    ) -> DataProto:
+        index = torch.tensor(sample_positions, dtype=torch.long, device=output.batch["prompts"].device)
+        tensors = {
+            key: output.batch[key][index].detach().cpu()
+            for key in ("prompts", "responses", "attention_mask")
+            if key in output.batch.keys()
+        }
+        non_tensor_batch = self._select_case_log_non_tensor(output, input_prompts, sample_positions)
+        return DataProto(
+            batch=TensorDict(tensors, batch_size=len(sample_positions)),
+            non_tensor_batch=non_tensor_batch,
+        )
+
+    def _select_case_log_non_tensor(
+        self, output: DataProto, input_prompts: DataProto, sample_positions: list[int]
+    ) -> dict[str, np.ndarray]:
+        non_tensor_batch = {}
+        for key in ("index", "uid", "experiment_name"):
+            values = None
+            if input_prompts.non_tensor_batch and key in input_prompts.non_tensor_batch:
+                values = input_prompts.non_tensor_batch[key]
+            elif output.non_tensor_batch and key in output.non_tensor_batch:
+                values = output.non_tensor_batch[key]
+            if values is None or len(values) <= max(sample_positions):
+                continue
+
+            selected = np.empty(len(sample_positions), dtype=object)
+            selected[:] = [values[pos] for pos in sample_positions]
+            non_tensor_batch[key] = selected
+        return non_tensor_batch
 
     def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:
         timing = {}

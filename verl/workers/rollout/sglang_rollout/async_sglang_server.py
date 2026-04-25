@@ -119,6 +119,10 @@ def _extract_prompt_logprobs_sglang(
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
 
 
+def _is_composed_dflash_student(model_config: HFModelConfig) -> bool:
+    return bool(getattr(model_config.hf_config, "verl_composed_dflash_student", False))
+
+
 class SGLangHttpServer:
     """SGLang http server in single node, this is equivalent to launch server with command line:
     ```
@@ -151,6 +155,7 @@ class SGLangHttpServer:
 
         self.config: RolloutConfig = omega_conf_to_dataclass(config)
         self.model_config: HFModelConfig = omega_conf_to_dataclass(model_config, dataclass_type=HFModelConfig)
+        self.is_composed_dflash_student = _is_composed_dflash_student(self.model_config)
         max_position_embeddings = get_max_position_embeddings(self.model_config.hf_config)
         if self.config.max_model_len is None:
             self.config.max_model_len = max_position_embeddings
@@ -172,6 +177,12 @@ class SGLangHttpServer:
 
         if self.rollout_mode != RolloutMode.HYBRID and self.config.load_format == "dummy":
             logger.warning(f"rollout mode is {self.rollout_mode}, load_format is dummy, set to auto")
+            self.config.load_format = "auto"
+        if self.is_composed_dflash_student and self.config.load_format == "dummy":
+            logger.warning(
+                "Composed DFLASH rollout trains only the draft model online, so SGLang target weights "
+                "cannot be initialized with load_format=dummy. Set rollout load_format to auto."
+            )
             self.config.load_format = "auto"
 
         # used for http server
@@ -299,9 +310,20 @@ class SGLangHttpServer:
         # enable_weights_cpu_backup is supported in sglang>=0.5.3
         if "enable_weights_cpu_backup" in [f.name for f in dataclasses.fields(ServerArgs)]:
             enable_weights_cpu_backup = (
-                True if self.rollout_mode == RolloutMode.COLOCATED or self.model_config.lora_rank > 0 else False
+                True
+                if (
+                    self.rollout_mode == RolloutMode.COLOCATED
+                    or self.model_config.lora_rank > 0
+                    or self.is_composed_dflash_student
+                )
+                else False
             )
             args["enable_weights_cpu_backup"] = enable_weights_cpu_backup
+        if (
+            self.is_composed_dflash_student
+            and "enable_draft_weights_cpu_backup" in [f.name for f in dataclasses.fields(ServerArgs)]
+        ):
+            args["enable_draft_weights_cpu_backup"] = True
 
         if self.config.enable_rollout_routing_replay:
             args.update({"enable_return_routed_experts": True})
