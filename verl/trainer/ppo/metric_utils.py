@@ -390,17 +390,43 @@ def compute_sglang_rollout_metrics(gen_batch_output: DataProto, timing_raw: dict
         return metrics
 
     total_verify_ct = 0.0
-    completion_tokens_for_spec = 0.0
-    for token_value, verify_value in zip(completion_tokens, spec_verify_ct, strict=False):
-        token_value = _to_optional_float(token_value)
-        verify_value = _to_optional_float(verify_value)
-        if token_value is None or verify_value is None or verify_value <= 0:
-            continue
-        completion_tokens_for_spec += token_value
-        total_verify_ct += verify_value
+    total_accepted_draft_tokens = 0.0
+    accepted_draft_tokens = non_tensor_batch.get("sglang_spec_accept_token_num")
+    if accepted_draft_tokens is not None:
+        for accept_value, verify_value in zip(accepted_draft_tokens, spec_verify_ct, strict=False):
+            accept_value = _to_optional_float(accept_value)
+            verify_value = _to_optional_float(verify_value)
+            if accept_value is None or verify_value is None or verify_value <= 0:
+                continue
+            total_accepted_draft_tokens += accept_value
+            total_verify_ct += verify_value
+    else:
+        for token_value, verify_value in zip(completion_tokens, spec_verify_ct, strict=False):
+            token_value = _to_optional_float(token_value)
+            verify_value = _to_optional_float(verify_value)
+            if token_value is None or verify_value is None or verify_value <= 0:
+                continue
+            # Older SGLang metadata only exposes completion_tokens. Subtract one
+            # target-produced boundary token per verify step to approximate the
+            # number of accepted draft tokens.
+            total_accepted_draft_tokens += max(token_value - verify_value, 0.0)
+            total_verify_ct += verify_value
 
     if total_verify_ct > 0:
-        metrics["rollout/sglang_spec_accept_length"] = completion_tokens_for_spec / total_verify_ct
+        metrics["rollout/sglang_spec_accept_length"] = total_accepted_draft_tokens / total_verify_ct
+
+    draft_token_count = non_tensor_batch.get("sglang_spec_draft_token_num")
+    if draft_token_count is None:
+        return metrics
+
+    total_draft_tokens = 0.0
+    for value in draft_token_count:
+        value = _to_optional_float(value)
+        if value is not None and value > 0:
+            total_draft_tokens += value
+
+    if total_draft_tokens > 0:
+        metrics["rollout/sglang_spec_accept_rate"] = total_accepted_draft_tokens / total_draft_tokens
     return metrics
 
 

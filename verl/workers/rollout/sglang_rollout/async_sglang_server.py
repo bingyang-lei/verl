@@ -553,6 +553,8 @@ class SGLangHttpServer:
         }
         for meta_key, extra_key in (
             ("spec_accept_length", "sglang_spec_accept_length"),
+            ("spec_accept_token_num", "sglang_spec_accept_token_num"),
+            ("spec_draft_token_num", "sglang_spec_draft_token_num"),
             ("spec_verify_ct", "sglang_spec_verify_ct"),
             ("decode_throughput", "sglang_decode_throughput"),
         ):
