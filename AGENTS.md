@@ -6,14 +6,9 @@
 
 ## Build, Test, and Development Commands
 
-Create an editable development environment:
+you can use this conda env for test or checking: 
 
-```bash
-pip install -e .
-pip install -r requirements-test.txt
-```
-
-Run focused tests while developing:
+Run focused tests while developing: source /mnt/shared-storage-user/p1-shared/leihaodi/miniconda3/bin/activate verl
 
 ```bash
 pytest tests/test_protocol_on_cpu.py

@@ -1,8 +1,24 @@
 #!/usr/bin/env bash
 unset RAY_ADDRESS
 pkill -9 ray
+pkill -9 python
+sleep 1
 export RAY_ADDRESS=local
 set -xeuo pipefail
+
+run_gpu_stress_test_on_exit() {
+    local script_exit_code=$?
+    set +e
+    echo "[cleanup] Running gpu_stress_test.py before exiting..."
+    python3 "/mnt/shared-storage-user/leihaodi/gpu_stress_test.py"
+    local stress_exit_code=$?
+    if [ ${stress_exit_code} -ne 0 ]; then
+        echo "[cleanup] gpu_stress_test.py failed with exit code ${stress_exit_code}"
+    fi
+    trap - EXIT
+    exit ${script_exit_code}
+}
+trap run_gpu_stress_test_on_exit EXIT
 
 ############################ Quick Config ############################
 cd /mnt/shared-storage-user/leihaodi/opd/verl
@@ -11,8 +27,14 @@ ROLLOUT_NAME="sglang" # sglang or vllm
 
 MAIN_MODEL_PATH="/mnt/shared-storage-user/p1-shared/Qwen/Qwen3-4B"
 DRAFT_MODEL_PATH="/mnt/shared-storage-user/leihaodi/imo/SpecForge/outputs/qwen3-4b-dflash_data/epoch_5_step_295000"
+
+# /mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl 
+# /mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl
 TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl"
-TEST_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_test_benchmarks_user_prompt.jsonl"
+TRAIN_JSONL_FILENAME="$(basename "$TRAIN_JSONL")"
+TRAIN_JSONL_NAME="${TRAIN_JSONL_FILENAME%.jsonl}"
+
+TEST_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_test_benchmarks_user_prompt.jsonl" # 实际上，不使用valid功能
 
 STUDENT_MODEL="Qwen3-4B-dflash"
 TEACHER_MODEL="Qwen3-4B"
@@ -26,6 +48,9 @@ TEACHER_MODEL_PATH="$MAIN_MODEL_PATH"
 USE_POLICY_GRADIENT=False
 DISTILLATION_LOSS_MODE="k3"
 USE_FUSED_KERNELS=False
+TEMPERATURE=1.0
+
+# ROLLOUT_TEMPERATURE=0.0
 
 DISTILLATION_LOSS_MAX_CLAMP=10.0
 DISTILLATION_LOG_PROB_MIN_CLAMP=-10.0
@@ -35,18 +60,21 @@ WANDB_PROJECT='verl-dflash-opd'
 MAX_PROMPT=512
 MAX_RESPONSE_LENGTH=4096
 MAX_NUM_TOKENS=$(( MAX_PROMPT + MAX_RESPONSE_LENGTH + 1 ))
-TRAIN_PROMPT_BSZ=32
+TRAIN_PROMPT_BSZ=48
 STUDENT_MICRO_BATCH_SIZE_PER_GPU=2
 STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT + MAX_RESPONSE_LENGTH) ))
 USE_DYNAMIC_BSZ=True
 
-STUDENT_WORLD_SIZE=4
+STUDENT_WORLD_SIZE=6
 
-TEACHER_WORLD_SIZE=4
+TEACHER_WORLD_SIZE=2
 
+inference_max_num_seqs=256
+rollout_max_num_seqs=256
 SP=1
 
-EXP_NAME="fsdp/student-teacher/loss-${DISTILLATION_LOSS_MODE}"
+EXP_NAME="fsdp/student-teacher/loss-${DISTILLATION_LOSS_MODE}/train-${TRAIN_JSONL_NAME}"
+CKPT_DIR="checkpoints/${WANDB_PROJECT}/${EXP_NAME}"
 
 ENFORCE_EAGER=False # true for faster debugging
 
@@ -95,11 +123,12 @@ DISTILLATION=(
     distillation.teacher_models.teacher_model.model_path="$TEACHER_MODEL_PATH"
     distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=1
     distillation.teacher_models.teacher_model.inference.name=$ROLLOUT_NAME
+    distillation.teacher_models.teacher_model.inference.temperature=$TEMPERATURE
     distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.5
     distillation.teacher_models.teacher_model.inference.enforce_eager=$ENFORCE_EAGER
     distillation.teacher_models.teacher_model.inference.max_model_len=$MAX_NUM_TOKENS
     distillation.teacher_models.teacher_model.inference.max_num_batched_tokens=$MAX_NUM_TOKENS
-    distillation.teacher_models.teacher_model.inference.max_num_seqs=$MAX_NUM_TOKENS
+    distillation.teacher_models.teacher_model.inference.max_num_seqs=$inference_max_num_seqs
     distillation.distillation_loss.loss_mode=$DISTILLATION_LOSS_MODE
     distillation.distillation_loss.topk=1
     distillation.distillation_loss.use_task_rewards=False
@@ -109,7 +138,7 @@ DISTILLATION=(
 )
 
 STUDENT=(
-    actor_rollout_ref.actor.optim.lr=1e-6
+    actor_rollout_ref.actor.optim.lr=1e-5
     actor_rollout_ref.actor.ppo_mini_batch_size=$TRAIN_PROMPT_BSZ
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$STUDENT_MICRO_BATCH_SIZE_PER_GPU
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$STUDENT_MAX_TOKEN_LEN_PER_GPU
@@ -125,19 +154,32 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=$USE_DYNAMIC_BSZ
     actor_rollout_ref.rollout.tensor_model_parallel_size=1
     actor_rollout_ref.rollout.name=$ROLLOUT_NAME
+    
+    actor_rollout_ref.rollout.temperature=$TEMPERATURE
+    actor_rollout_ref.rollout.val_kwargs.temperature=$TEMPERATURE
+
+    # actor_rollout_ref.rollout.do_sample=False
+    # actor_rollout_ref.rollout.temperature=$ROLLOUT_TEMPERATURE
+    # actor_rollout_ref.rollout.top_k=1
+    # actor_rollout_ref.rollout.top_p=1.0
+    # actor_rollout_ref.rollout.val_kwargs.do_sample=False
+    # actor_rollout_ref.rollout.val_kwargs.temperature=$ROLLOUT_TEMPERATURE
+    # actor_rollout_ref.rollout.val_kwargs.top_k=1
+    # actor_rollout_ref.rollout.val_kwargs.top_p=1.0
+
     actor_rollout_ref.rollout.load_format=auto
     # actor_rollout_ref.rollout.gpu_memory_utilization=0.9
     actor_rollout_ref.rollout.calculate_log_probs=False
     actor_rollout_ref.rollout.max_model_len=$MAX_NUM_TOKENS
     actor_rollout_ref.rollout.max_num_batched_tokens=$MAX_NUM_TOKENS
-    actor_rollout_ref.rollout.max_num_seqs=$MAX_NUM_TOKENS
+    actor_rollout_ref.rollout.max_num_seqs=$rollout_max_num_seqs
     actor_rollout_ref.rollout.n=1
     +actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_algorithm=DFLASH
     +actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_draft_model_path="$DRAFT_MODEL_PATH"
     +actor_rollout_ref.rollout.engine_kwargs.sglang.tp_size=1
     +actor_rollout_ref.rollout.engine_kwargs.sglang.dtype=bfloat16
     +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=fa3
-    +actor_rollout_ref.rollout.engine_kwargs.sglang.mem_fraction_static=0.3
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.mem_fraction_static=0.5
     +actor_rollout_ref.rollout.engine_kwargs.sglang.trust_remote_code=True
 )
 
@@ -150,14 +192,15 @@ TRAINER=(
     trainer.logger='["console","wandb"]'
     trainer.project_name=$WANDB_PROJECT
     trainer.experiment_name=$EXP_NAME
+    trainer.default_local_dir="$CKPT_DIR"
     trainer.n_gpus_per_node=$STUDENT_WORLD_SIZE
     trainer.nnodes=1
     trainer.save_freq=200
     trainer.test_freq=-1
-    trainer.total_epochs=3
+    trainer.total_epochs=1
     trainer.val_before_train=False
     trainer.resume_mode=disable
-    trainer.log_val_generations=5
+    trainer.log_val_generations=10
 )
 
 
