@@ -684,6 +684,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         set_expandable_segments(False)
         log_gpu_memory_usage("Before resume weights", logger=logger)
+        aggressive_empty_cache(force_sync=True)
 
         # 1. resume rollout memory (weights were released during sleep)
         if self.config.rollout.free_cache_engine:

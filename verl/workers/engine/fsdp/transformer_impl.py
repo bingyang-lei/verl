@@ -996,13 +996,81 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 raise NotImplementedError(f"Unsupported nested tensor part dim for DFLASH OPD: {part.dim()}.")
         return output
 
+    @staticmethod
+    def _compute_composed_dflash_lengths(
+        *,
+        attention_mask: torch.Tensor,
+        prompts: torch.Tensor,
+        responses: torch.Tensor,
+        device: torch.device,
+    ) -> tuple[torch.LongTensor, torch.LongTensor]:
+        if prompts.is_nested:
+            prompt_lengths = prompts.offsets().diff().to(device=device, dtype=torch.long)
+        else:
+            prompt_width = prompts.shape[1]
+            prompt_lengths = attention_mask[:, :prompt_width].sum(dim=1).to(device=device, dtype=torch.long)
+
+        if responses.is_nested:
+            response_lengths = responses.offsets().diff().to(device=device, dtype=torch.long)
+        else:
+            prompt_width = prompts.shape[1] if not prompts.is_nested else int(prompt_lengths.max().item())
+            response_width = responses.shape[1]
+            response_lengths = (
+                attention_mask[:, prompt_width : prompt_width + response_width]
+                .sum(dim=1)
+                .to(device=device, dtype=torch.long)
+            )
+        return prompt_lengths, response_lengths
+
+    @staticmethod
+    def _compact_padded_composed_dflash_inputs(
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        pad_token_id: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        valid_lengths = attention_mask.long().sum(dim=1)
+        max_seq_len = int(valid_lengths.max().item())
+        batch_size = input_ids.shape[0]
+        device = input_ids.device
+
+        compact_input_ids = input_ids.new_full((batch_size, max_seq_len), pad_token_id)
+        compact_attention_mask = (
+            torch.arange(max_seq_len, device=device).unsqueeze(0) < valid_lengths.to(device=device).unsqueeze(1)
+        ).to(dtype=attention_mask.dtype)
+
+        if position_ids.dim() == 3:
+            compact_position_ids = position_ids.new_zeros((batch_size, position_ids.shape[1], max_seq_len))
+        else:
+            compact_position_ids = position_ids.new_zeros((batch_size, max_seq_len))
+
+        for batch_idx in range(batch_size):
+            valid_mask = attention_mask[batch_idx].bool()
+            valid_len = int(valid_lengths[batch_idx].item())
+            compact_input_ids[batch_idx, :valid_len] = input_ids[batch_idx, valid_mask]
+            if position_ids.dim() == 3:
+                compact_position_ids[batch_idx, :, :valid_len] = position_ids[batch_idx, :, valid_mask]
+            else:
+                compact_position_ids[batch_idx, :valid_len] = position_ids[batch_idx, valid_mask]
+
+        return compact_input_ids, compact_attention_mask, compact_position_ids
+
     def _prepare_composed_dflash_inputs(self, micro_batch: TensorDict):
         pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
         input_ids = micro_batch["input_ids"]
         position_ids = micro_batch["position_ids"]
         attention_mask = micro_batch["attention_mask"]
+        original_attention_mask = attention_mask
         prompts = micro_batch["prompts"]
         responses = micro_batch["responses"]
+
+        prompt_lengths, response_lengths = self._compute_composed_dflash_lengths(
+            attention_mask=original_attention_mask,
+            prompts=prompts,
+            responses=responses,
+            device=input_ids.device,
+        )
 
         if input_ids.is_nested:
             batch_size = micro_batch.batch_size[0]
@@ -1024,15 +1092,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 )
         else:
             batch_size = input_ids.shape[0]
-
-        if prompts.is_nested:
-            prompt_lengths = prompts.offsets().diff().to(device=input_ids.device, dtype=torch.long)
-        else:
-            prompt_lengths = attention_mask[:, : prompts.shape[1]].sum(dim=1).to(torch.long)
-        if responses.is_nested:
-            response_lengths = responses.offsets().diff().to(device=input_ids.device, dtype=torch.long)
-        else:
-            response_lengths = attention_mask[:, prompts.shape[1] :].sum(dim=1).to(torch.long)
+            if not bool(original_attention_mask.all()):
+                input_ids, attention_mask, position_ids = self._compact_padded_composed_dflash_inputs(
+                    input_ids=input_ids,
+                    attention_mask=original_attention_mask,
+                    position_ids=position_ids,
+                    pad_token_id=pad_token_id,
+                )
 
         raw_reject_indices = tu.get_non_tensor_data(
             data=micro_batch, key="dflash_reject_token_indices", default=None
@@ -1214,12 +1280,16 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if isinstance(output, dict):
                 dflash_log_probs = output.get("dflash_log_probs")
                 dflash_entropy = output.get("dflash_entropy")
+                dflash_loss_mask = output.get("dflash_loss_mask")
             else:
                 dflash_log_probs = getattr(output, "dflash_log_probs", None)
                 dflash_entropy = getattr(output, "dflash_entropy", None)
+                dflash_loss_mask = getattr(output, "dflash_loss_mask", None)
 
             if dflash_log_probs is None:
                 raise RuntimeError("Composed DFLASH OPD forward did not return dflash_log_probs.")
+            if dflash_loss_mask is None:
+                raise RuntimeError("Composed DFLASH OPD forward did not return dflash_loss_mask.")
 
             def format_dflash_sequence_output(sequence_output: torch.Tensor) -> torch.Tensor:
                 input_ids = micro_batch["input_ids"]
@@ -1236,7 +1306,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     [sequence_output[i, : int(seq_lens[i].item())] for i in range(seq_lens.numel())], dim=0
                 )
 
-            model_output = {"log_probs": format_dflash_sequence_output(dflash_log_probs)}
+            model_output = {
+                "log_probs": format_dflash_sequence_output(dflash_log_probs),
+                "opd_loss_mask": format_dflash_sequence_output(dflash_loss_mask),
+            }
             calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
             if calculate_entropy:
                 if dflash_entropy is None:

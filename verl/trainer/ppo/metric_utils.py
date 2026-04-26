@@ -86,6 +86,42 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     )
 
 
+def _numeric_non_tensor_values(batch: DataProto, key: str) -> np.ndarray | None:
+    values = batch.non_tensor_batch.get(key)
+    if values is None:
+        return None
+    numeric_values = []
+    for value in np.asarray(values, dtype=object).reshape(-1):
+        if value is None:
+            continue
+        if hasattr(value, "item"):
+            value = value.item()
+        numeric_values.append(float(value))
+    if not numeric_values:
+        return None
+    return np.asarray(numeric_values, dtype=np.float32)
+
+
+def compute_dflash_rollout_metrics(batch: DataProto) -> dict[str, Any]:
+    metrics = {}
+    for key, metric_prefix in (
+        ("dflash_reject_token_mask_raw_len", "opd/rollout/reject_mask_raw_len"),
+        ("dflash_reject_token_mask_aligned_len", "opd/rollout/reject_mask_aligned_len"),
+        ("dflash_reject_token_count", "opd/rollout/reject_token_count"),
+    ):
+        values = _numeric_non_tensor_values(batch, key)
+        if values is None:
+            continue
+        metrics[f"{metric_prefix}/mean"] = float(np.mean(values))
+        metrics[f"{metric_prefix}/max"] = float(np.max(values))
+        metrics[f"{metric_prefix}/min"] = float(np.min(values))
+
+    empty_values = _numeric_non_tensor_values(batch, "dflash_empty_reject_token_indices")
+    if empty_values is not None:
+        metrics["opd/rollout/empty_reject_ratio"] = float(np.mean(empty_values))
+    return metrics
+
+
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
@@ -269,6 +305,8 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         metrics["tool_call_counts/min"] = tool_call_counts.min()
         metrics["tool_call_counts/max"] = tool_call_counts.max()
         metrics["tool_call_counts/mean"] = tool_call_counts.mean()
+
+    metrics.update(compute_dflash_rollout_metrics(batch))
 
     return metrics
 

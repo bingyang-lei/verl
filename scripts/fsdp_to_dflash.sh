@@ -1,6 +1,6 @@
-step_name="global_step_1400"
+step_name="global_step_200"
 # train-merged_math4w_code4w_user_prompt train-8w_plus_test_user_prompt
-train_names=(train-merged_math4w_code4w_user_prompt train-8w_plus_test_user_prompt)
+train_names=(train-8w_plus_test_user_prompt)
 cd /mnt/shared-storage-user/leihaodi/opd/verl
 for train_name in "${train_names[@]}"; do
     python scripts/extract_dflash_draft_from_fsdp.py \

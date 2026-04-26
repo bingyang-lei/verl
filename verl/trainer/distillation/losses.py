@@ -106,18 +106,85 @@ def get_distillation_loss_settings(loss_name: str) -> DistillationLossSettings:
     return DISTILLATION_SETTINGS_REGISTRY[loss_name]
 
 
+def _padded_response_mask(response_mask: torch.Tensor) -> torch.Tensor:
+    if response_mask.is_nested:
+        return response_mask.bool().to_padded_tensor(False)
+    return response_mask.bool()
+
+
+def get_effective_distillation_response_mask(data: TensorDict, model_output: Optional[dict] = None) -> torch.Tensor:
+    response_mask = _padded_response_mask(data["response_mask"])
+    if model_output is None or "opd_loss_mask" not in model_output:
+        return response_mask
+
+    opd_loss_mask = no_padding_2_padding(model_output["opd_loss_mask"], data).bool()
+    if opd_loss_mask.shape != response_mask.shape:
+        raise ValueError(
+            f"OPD loss mask shape {tuple(opd_loss_mask.shape)} does not match "
+            f"response mask shape {tuple(response_mask.shape)}."
+        )
+    return response_mask & opd_loss_mask
+
+
 def compute_distillation_loss_range(
     distillation_losses: torch.Tensor, response_mask: torch.Tensor
 ) -> dict[str, Metric]:
     """Compute min and max distillation loss over valid response tokens."""
-    if response_mask.is_nested:
-        distillation_losses_response = distillation_losses[response_mask.bool().to_padded_tensor(False)]
-    else:
-        distillation_losses_response = distillation_losses[response_mask.bool()]
+    distillation_losses_response = distillation_losses[response_mask.bool()]
+    if distillation_losses_response.numel() == 0:
+        zero = distillation_losses.detach().new_tensor(0.0)
+        return {
+            "distillation/loss_min": Metric(AggregationType.MIN, zero),
+            "distillation/loss_max": Metric(AggregationType.MAX, zero),
+        }
     return {
         "distillation/loss_min": Metric(AggregationType.MIN, distillation_losses_response.min()),
         "distillation/loss_max": Metric(AggregationType.MAX, distillation_losses_response.max()),
     }
+
+
+def compute_opd_distillation_metrics(
+    *,
+    model_output: dict,
+    response_mask: torch.Tensor,
+    effective_response_mask: torch.Tensor,
+) -> dict[str, Metric]:
+    metrics: dict[str, Metric] = {}
+    if "opd_loss_mask" not in model_output:
+        return metrics
+    response_token_count = response_mask.sum().to(torch.float32)
+    effective_token_count = effective_response_mask.sum().to(torch.float32)
+    metrics["distillation/opd_effective_token_count"] = Metric(AggregationType.SUM, effective_token_count)
+    if response_token_count.item() > 0:
+        metrics["distillation/opd_effective_token_ratio"] = Metric(
+            AggregationType.MEAN, effective_token_count / response_token_count
+        )
+    else:
+        metrics["distillation/opd_effective_token_ratio"] = Metric(
+            AggregationType.MEAN, response_token_count.new_tensor(0.0)
+        )
+
+    response_sample_mask = response_mask.sum(dim=-1) > 0
+    skipped_sample_mask = response_sample_mask & (effective_response_mask.sum(dim=-1) == 0)
+    if response_sample_mask.any():
+        skipped_ratio = skipped_sample_mask.float().sum() / response_sample_mask.float().sum()
+    else:
+        skipped_ratio = response_token_count.new_tensor(0.0)
+    metrics["distillation/opd_skipped_sample_ratio"] = Metric(AggregationType.MEAN, skipped_ratio)
+
+    sum_metric_keys = {
+        "opd_valid_anchor_count": "distillation/opd_valid_anchor_count",
+        "opd_skipped_sample_count": "distillation/opd_skipped_sample_count",
+        "opd_empty_reject_sample_count": "distillation/opd_empty_reject_sample_count",
+        "opd_total_reject_count": "distillation/opd_total_reject_count",
+        "opd_sample_count": "distillation/opd_sample_count",
+        "opd_target_token_count": "distillation/opd_target_token_count",
+    }
+    for source_key, metric_key in sum_metric_keys.items():
+        value = model_output.get(source_key)
+        if value is not None:
+            metrics[metric_key] = Metric(AggregationType.SUM, value)
+    return metrics
 
 
 def compute_topk_loss(
@@ -246,15 +313,40 @@ def distillation_loss(
         model_output=model_output,
         data=data,
     )
-    response_mask = data["response_mask"]
+    response_mask = _padded_response_mask(data["response_mask"])
+    effective_response_mask = get_effective_distillation_response_mask(data=data, model_output=model_output)
     loss_agg_mode = config.loss_agg_mode
 
     distillation_metrics.update(
-        compute_distillation_loss_range(distillation_losses=distillation_losses, response_mask=response_mask)
+        compute_distillation_loss_range(
+            distillation_losses=distillation_losses, response_mask=effective_response_mask
+        )
+    )
+    distillation_metrics.update(
+        compute_opd_distillation_metrics(
+            model_output=model_output,
+            response_mask=response_mask,
+            effective_response_mask=effective_response_mask,
+        )
     )
     if loss_config.loss_max_clamp is not None:
+        valid_losses = distillation_losses[effective_response_mask.bool()]
+        if valid_losses.numel() > 0:
+            clamp_fraction = (valid_losses.abs() >= loss_config.loss_max_clamp).float().mean()
+        else:
+            clamp_fraction = distillation_losses.detach().new_tensor(0.0)
+        distillation_metrics["distillation/loss_clamp_fraction"] = Metric(
+            AggregationType.MEAN, clamp_fraction
+        )
         # clamping min is for k1 loss which can be negative
         distillation_losses = distillation_losses.clamp(min=-loss_config.loss_max_clamp, max=loss_config.loss_max_clamp)
+
+    if not bool(effective_response_mask.any()):
+        if "log_probs" in model_output:
+            zero_loss = no_padding_2_padding(model_output["log_probs"], data).sum() * 0.0
+        else:
+            zero_loss = distillation_losses.sum() * 0.0
+        return zero_loss, distillation_metrics
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
@@ -265,14 +357,12 @@ def distillation_loss(
         old_log_prob = data["old_log_probs"]
         if old_log_prob.is_nested:
             old_log_prob = data["old_log_probs"].to_padded_tensor(0.0)
-        if response_mask.is_nested:
-            response_mask = response_mask.to_padded_tensor(False)
         rollout_is_weights = data.get("rollout_is_weights", None)
         distillation_loss, pg_metrics = policy_loss_fn(
             old_log_prob=old_log_prob,
             log_prob=log_prob,
             advantages=-distillation_losses.detach(),
-            response_mask=response_mask,
+            response_mask=effective_response_mask,
             loss_agg_mode=loss_agg_mode,
             config=loss_config,
             rollout_is_weights=rollout_is_weights,
@@ -281,11 +371,9 @@ def distillation_loss(
         distillation_metrics.update(pg_metrics)
     else:
         # Directly backpropagate distillation loss as a supervised loss, as in https://arxiv.org/abs/2306.13649.
-        if response_mask.is_nested:
-            response_mask = response_mask.to_padded_tensor(False)
         distillation_loss = agg_loss(
             loss_mat=distillation_losses,
-            loss_mask=response_mask,
+            loss_mask=effective_response_mask,
             loss_agg_mode=loss_agg_mode,
             **config.global_batch_info,
         )
@@ -310,15 +398,23 @@ def compute_forward_kl_topk(
     distillation_losses = no_padding_2_padding(model_output["distillation_losses"], data)
     student_mass = no_padding_2_padding(model_output["student_mass"], data)
     teacher_mass = no_padding_2_padding(model_output["teacher_mass"], data)
-    if data["response_mask"].is_nested:
-        response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
-    else:
-        response_mask_bool = data["response_mask"].bool()
+    response_mask_bool = get_effective_distillation_response_mask(data=data, model_output=model_output)
     assert distillation_losses.shape == student_mass.shape == teacher_mass.shape == response_mask_bool.shape
 
     # Log amount of mass in the top-k log probabilities for both student and teacher.
     student_mass = student_mass[response_mask_bool]
     teacher_mass = teacher_mass[response_mask_bool]
+    if student_mass.numel() == 0:
+        zero = distillation_losses.detach().new_tensor(0.0)
+        distillation_metrics = {
+            "distillation/student_mass": zero.item(),
+            "distillation/student_mass_min": Metric(AggregationType.MIN, zero),
+            "distillation/student_mass_max": Metric(AggregationType.MAX, zero),
+            "distillation/teacher_mass": zero.item(),
+            "distillation/teacher_mass_min": Metric(AggregationType.MIN, zero),
+            "distillation/teacher_mass_max": Metric(AggregationType.MAX, zero),
+        }
+        return distillation_losses, distillation_metrics
     distillation_metrics = {
         "distillation/student_mass": student_mass.mean().item(),
         "distillation/student_mass_min": Metric(AggregationType.MIN, student_mass.min()),
@@ -355,10 +451,7 @@ def compute_distillation_loss_reverse_kl_estimator(
     """
     student_log_probs = no_padding_2_padding(model_output["log_probs"], data)
     teacher_log_probs = no_padding_2_padding(data["teacher_logprobs"], data).squeeze(-1)
-    if data["response_mask"].is_nested:
-        response_mask_bool = data["response_mask"].bool().to_padded_tensor(False)
-    else:
-        response_mask_bool = data["response_mask"].bool()
+    response_mask_bool = get_effective_distillation_response_mask(data=data, model_output=model_output)
     assert teacher_log_probs.shape == student_log_probs.shape == response_mask_bool.shape
 
     loss_config: DistillationLossConfig = distillation_config.distillation_loss
@@ -366,7 +459,11 @@ def compute_distillation_loss_reverse_kl_estimator(
         logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
     )
     # Since k1 can be negative, log the mean absolute loss.
+    if response_mask_bool.any():
+        abs_loss = distillation_losses[response_mask_bool].abs().mean()
+    else:
+        abs_loss = distillation_losses.detach().new_tensor(0.0)
     metrics = {
-        "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
+        "distillation/abs_loss": Metric(AggregationType.MEAN, abs_loss),
     }
     return distillation_losses, metrics

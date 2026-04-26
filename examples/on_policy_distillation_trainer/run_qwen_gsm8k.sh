@@ -30,7 +30,7 @@ DRAFT_MODEL_PATH="/mnt/shared-storage-user/leihaodi/imo/SpecForge/outputs/qwen3-
 
 # /mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl 
 # /mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl
-TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl"
+TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl"
 TRAIN_JSONL_FILENAME="$(basename "$TRAIN_JSONL")"
 TRAIN_JSONL_NAME="${TRAIN_JSONL_FILENAME%.jsonl}"
 
@@ -60,7 +60,9 @@ WANDB_PROJECT='verl-dflash-opd'
 MAX_PROMPT=512
 MAX_RESPONSE_LENGTH=4096
 MAX_NUM_TOKENS=$(( MAX_PROMPT + MAX_RESPONSE_LENGTH + 1 ))
-TRAIN_PROMPT_BSZ=48
+TRAIN_PROMPT_BSZ=24
+save_freq=100
+
 STUDENT_MICRO_BATCH_SIZE_PER_GPU=2
 STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT + MAX_RESPONSE_LENGTH) ))
 USE_DYNAMIC_BSZ=True
@@ -138,7 +140,7 @@ DISTILLATION=(
 )
 
 STUDENT=(
-    actor_rollout_ref.actor.optim.lr=1e-5
+    actor_rollout_ref.actor.optim.lr=1e-6
     actor_rollout_ref.actor.ppo_mini_batch_size=$TRAIN_PROMPT_BSZ
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$STUDENT_MICRO_BATCH_SIZE_PER_GPU
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$STUDENT_MAX_TOKEN_LEN_PER_GPU
@@ -154,6 +156,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=$USE_DYNAMIC_BSZ
     actor_rollout_ref.rollout.tensor_model_parallel_size=1
     actor_rollout_ref.rollout.name=$ROLLOUT_NAME
+    # actor_rollout_ref.rollout.free_cache_engine=False
     
     actor_rollout_ref.rollout.temperature=$TEMPERATURE
     actor_rollout_ref.rollout.val_kwargs.temperature=$TEMPERATURE
@@ -195,7 +198,7 @@ TRAINER=(
     trainer.default_local_dir="$CKPT_DIR"
     trainer.n_gpus_per_node=$STUDENT_WORLD_SIZE
     trainer.nnodes=1
-    trainer.save_freq=200
+    trainer.save_freq=$save_freq
     trainer.test_freq=-1
     trainer.total_epochs=1
     trainer.val_before_train=False

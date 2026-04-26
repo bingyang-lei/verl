@@ -49,7 +49,7 @@ from verl.utils.profiler import DistProfiler, build_sglang_profiler_args
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
 from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
-from verl.workers.rollout.sglang_rollout.utils import SGLANG_LORA_NAME
+from verl.workers.rollout.sglang_rollout.utils import SGLANG_LORA_NAME, align_dflash_reject_token_mask
 from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn
 
 logger = logging.getLogger(__file__)
@@ -585,10 +585,19 @@ class SGLangHttpServer:
 
         dflash_reject_token_mask = meta_info.get("dflash_reject_token_mask")
         if dflash_reject_token_mask is not None:
+            aligned_reject_token_mask = align_dflash_reject_token_mask(
+                dflash_reject_token_mask, response_len=len(token_ids)
+            )
             dflash_reject_token_indices = [
-                idx for idx, is_reject in enumerate(dflash_reject_token_mask[: len(token_ids)]) if bool(is_reject)
+                idx for idx, is_reject in enumerate(aligned_reject_token_mask) if bool(is_reject)
             ]
             extra_fields["dflash_reject_token_indices"] = dflash_reject_token_indices
+            extra_fields["dflash_reject_token_mask_raw_len"] = len(dflash_reject_token_mask)
+            extra_fields["dflash_reject_token_mask_aligned_len"] = len(aligned_reject_token_mask)
+            extra_fields["dflash_reject_token_count"] = len(dflash_reject_token_indices)
+            extra_fields["dflash_empty_reject_token_indices"] = int(
+                len(token_ids) > 0 and len(dflash_reject_token_indices) == 0
+            )
             if len(token_ids) > 0 and len(dflash_reject_token_indices) == 0:
                 try:
                     self._write_dflash_outlier_log(
@@ -598,6 +607,7 @@ class SGLangHttpServer:
                         token_ids=token_ids,
                         meta_info=meta_info,
                         reject_mask_len=len(dflash_reject_token_mask),
+                        aligned_reject_mask_len=len(aligned_reject_token_mask),
                     )
                 except Exception:
                     logger.exception("Failed to write DFLASH OPD outlier log for request %s.", request_id)
@@ -634,6 +644,7 @@ class SGLangHttpServer:
         token_ids: list[int],
         meta_info: dict[str, Any],
         reject_mask_len: int,
+        aligned_reject_mask_len: int,
     ) -> None:
         prompt_token_ids = prompt_ids.tolist() if hasattr(prompt_ids, "tolist") else list(prompt_ids)
         prompt_text = self._decode_token_ids(prompt_token_ids)
@@ -646,6 +657,7 @@ class SGLangHttpServer:
             "finish_reason": meta_info.get("finish_reason"),
             "completion_tokens": meta_info.get("completion_tokens", len(token_ids)),
             "dflash_reject_token_mask_len": reject_mask_len,
+            "dflash_reject_token_mask_aligned_len": aligned_reject_mask_len,
             "prompt_token_ids": prompt_token_ids,
             "response_token_ids": list(token_ids),
             "prompt_text": prompt_text,

@@ -687,6 +687,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        last_error: Optional[BaseException] = None
 
         for attempt in range(self.max_attempts):
             try:
@@ -700,14 +701,17 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                             response.raise_for_status()
                             return await _read_async_response(response)
 
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as e:
+                last_error = e
                 logger.warning(f"Async request to {endpoint} timed out (attempt {attempt + 1})")
-            except aiohttp.ClientConnectorError:
+            except aiohttp.ClientConnectorError as e:
+                last_error = e
                 logger.warning(f"Connection error for {endpoint} (attempt {attempt + 1})")
             except aiohttp.ClientResponseError as e:
                 logger.error(f"HTTP error for {endpoint}: {e}")
                 raise
             except Exception as e:
+                last_error = e
                 logger.error(f"Unexpected error for {endpoint}: {e}")
                 if attempt == self.max_attempts - 1:
                     raise
@@ -715,7 +719,10 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             if attempt < self.max_attempts - 1:
                 await asyncio.sleep(self.retry_delay * (2**attempt))
 
-        raise RuntimeError(f"Failed to complete async request to {endpoint} after {self.max_attempts} attempts")
+        detail = f": last error was {type(last_error).__name__}: {last_error}" if last_error is not None else ""
+        raise RuntimeError(
+            f"Failed to complete async request to {endpoint} after {self.max_attempts} attempts{detail}"
+        )
 
     async def release_memory_occupation(self, tags: Optional[list[str]] = None) -> dict[str, Any]:
         """Release GPU memory occupation temporarily (async version).
