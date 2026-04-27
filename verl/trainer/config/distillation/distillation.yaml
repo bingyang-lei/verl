@@ -33,6 +33,12 @@ distillation_loss:
   # The coef of the distillation loss when use_task_rewards is true
   distillation_loss_coef: 1.0
 
+  # Token weight for the standard response-token OPD stream.
+  response_stream_weight: 1.0
+
+  # Token weight for DFLASH rejected draft suffix tokens.
+  rejected_draft_stream_weight: 1.0
+
   # Optional max clamp value for distillation loss. If null, no clamping is applied.
   loss_max_clamp: null
 

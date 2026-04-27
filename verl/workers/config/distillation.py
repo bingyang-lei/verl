@@ -40,6 +40,10 @@ class DistillationLossConfig(BaseConfig):
         Whether to include task rewards alongside distillation loss.
     distillation_loss_coef (float):
         Coefficient for distillation loss when combined with task rewards.
+    response_stream_weight (float):
+        Token weight for the standard response-token OPD stream.
+    rejected_draft_stream_weight (float):
+        Token weight for DFLASH rejected draft suffix tokens.
     loss_max_clamp (float, optional):
         Maximum value to clamp distillation loss. If None, no clamping is applied.
     log_prob_min_clamp (float, optional):
@@ -66,6 +70,8 @@ class DistillationLossConfig(BaseConfig):
     topk: Optional[int] = 128
     use_task_rewards: bool = True
     distillation_loss_coef: float = 1.0
+    response_stream_weight: float = 1.0
+    rejected_draft_stream_weight: float = 1.0
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
 

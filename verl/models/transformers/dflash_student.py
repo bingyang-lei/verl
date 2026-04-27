@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import time
 from contextlib import nullcontext
 from typing import Any, Callable, Optional, cast
 
@@ -26,6 +27,12 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+DFLASH_ATTENTION_IMPL_IDS = {
+    "eager": 0,
+    "sdpa": 1,
+    "flex_attention": 2,
+}
 
 try:
     from torch.nn.attention.flex_attention import BlockMask, create_block_mask
@@ -121,6 +128,12 @@ def create_dflash_block_mask(
     )
 
 
+def _set_config_attn_implementation(config: Any, attn_impl: str) -> None:
+    for attr_name in ("_attn_implementation", "_attn_implementation_internal", "attn_implementation"):
+        if hasattr(config, attr_name):
+            setattr(config, attr_name, attn_impl)
+
+
 class ComposedDFlashStudentForCausalLM(PreTrainedModel):
     """Train-only composed model: frozen target model + trainable DFLASH draft."""
 
@@ -152,7 +165,35 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         self.main_model = main_model
         self.draft_model = draft_model
         self.target_layer_ids = resolve_target_layer_ids(main_model=main_model, draft_model=draft_model)
+        self._configure_draft_attention()
         self.freeze_main_model()
+
+    def _configure_draft_attention(self) -> None:
+        requested_impl = (
+            getattr(self.config, "verl_dflash_attention_impl", None)
+            or os.getenv("VERL_DFLASH_ATTENTION_IMPL")
+            or "flex_attention"
+        )
+        requested_impl = str(requested_impl).lower()
+        if requested_impl == "auto":
+            requested_impl = "flex_attention"
+
+        if requested_impl == "flex_attention" and not FLEX_ATTENTION_AVAILABLE:
+            logger.warning("flex_attention is not available; falling back to sdpa for DFLASH draft attention.")
+            requested_impl = "sdpa"
+
+        if requested_impl not in DFLASH_ATTENTION_IMPL_IDS:
+            logger.warning(
+                "Unsupported DFLASH draft attention implementation %s. "
+                "Arbitrary DFLASH block masks are only wired for flex_attention, sdpa, or eager; falling back to %s.",
+                requested_impl,
+                "flex_attention" if FLEX_ATTENTION_AVAILABLE else "sdpa",
+            )
+            requested_impl = "flex_attention" if FLEX_ATTENTION_AVAILABLE else "sdpa"
+
+        draft_config = getattr(self.draft_model, "config", None)
+        if draft_config is not None:
+            _set_config_attn_implementation(draft_config, requested_impl)
 
     def freeze_main_model(self) -> None:
         for param in self.main_model.parameters():
@@ -265,6 +306,46 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
             raise ValueError("DFLASH OPD requires draft_model.block_size or draft_model.config.block_size.")
         return int(block_size)
 
+    def _get_lm_head_chunk_size(self) -> int:
+        chunk_size = getattr(self.config, "verl_dflash_lm_head_chunk_size", None)
+        if chunk_size is None:
+            chunk_size = os.getenv("VERL_DFLASH_LM_HEAD_CHUNK_SIZE", "2048")
+        chunk_size = int(chunk_size)
+        if chunk_size <= 0:
+            raise ValueError(f"verl_dflash_lm_head_chunk_size must be positive, got {chunk_size}.")
+        return chunk_size
+
+    def _get_response_anchor_stride(self) -> int:
+        stride = getattr(self.config, "verl_dflash_response_anchor_stride", None)
+        if stride is None:
+            stride = os.getenv("VERL_DFLASH_RESPONSE_ANCHOR_STRIDE", "1")
+        stride = int(stride)
+        if stride <= 0:
+            raise ValueError(f"verl_dflash_response_anchor_stride must be positive, got {stride}.")
+        return stride
+
+    def _get_rejected_draft_max_tokens_per_sample(self) -> Optional[int]:
+        value = getattr(self.config, "verl_dflash_rejected_draft_max_tokens_per_sample", None)
+        if value is None:
+            value = os.getenv("VERL_DFLASH_REJECTED_DRAFT_MAX_TOKENS_PER_SAMPLE")
+        if value is None or str(value).lower() in {"", "none", "null"}:
+            return None
+        value = int(value)
+        if value <= 0:
+            raise ValueError(f"verl_dflash_rejected_draft_max_tokens_per_sample must be positive, got {value}.")
+        return value
+
+    def _is_dflash_profiling_enabled(self) -> bool:
+        return os.getenv("VERL_DFLASH_PROFILE", "0").lower() in {"1", "true", "yes", "on"}
+
+    def _maybe_sync_for_profile(self, enabled: bool, device: torch.device) -> None:
+        if enabled and device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    def _is_oom_error(self, exc: RuntimeError) -> bool:
+        message = str(exc).lower()
+        return "out of memory" in message or "cuda error: out of memory" in message
+
     def _draft_sdpa_context(self):
         if torch.cuda.is_available():
             return torch.backends.cuda.sdp_kernel(
@@ -313,6 +394,37 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         )
         return self.get_input_embeddings()(noise_ids)
 
+    def _compute_selected_lm_log_probs(
+        self,
+        *,
+        draft_hidden: torch.Tensor,
+        output_embeddings: torch.nn.Module,
+        batch_indices: torch.LongTensor,
+        draft_indices: torch.LongTensor,
+        token_ids: torch.LongTensor,
+        chunk_size: int,
+        calculate_entropy: bool,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if batch_indices.numel() == 0:
+            empty = draft_hidden.new_empty((0,), dtype=torch.float32)
+            return empty, empty if calculate_entropy else None
+
+        selected_hidden = draft_hidden[batch_indices, draft_indices, :]
+        log_prob_chunks: list[torch.Tensor] = []
+        entropy_chunks: list[torch.Tensor] = []
+        for start in range(0, selected_hidden.shape[0], chunk_size):
+            end = min(start + chunk_size, selected_hidden.shape[0])
+            logits = output_embeddings(selected_hidden[start:end])
+            log_probs = F.log_softmax(logits.float(), dim=-1)
+            labels = token_ids[start:end].to(device=log_probs.device)
+            log_prob_chunks.append(log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1))
+            if calculate_entropy:
+                entropy_chunks.append(-(log_probs.exp() * log_probs).sum(dim=-1))
+
+        selected_log_probs = torch.cat(log_prob_chunks, dim=0)
+        selected_entropy = torch.cat(entropy_chunks, dim=0) if calculate_entropy else None
+        return selected_log_probs, selected_entropy
+
     def _build_opd_anchor_plan(
         self,
         *,
@@ -322,6 +434,10 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         response_lengths: torch.LongTensor,
         reject_token_indices: torch.LongTensor,
         draft_block_size: int,
+        response_anchor_stride: int = 1,
+        rejected_draft_anchor_indices: Optional[torch.LongTensor] = None,
+        rejected_draft_offsets: Optional[torch.LongTensor] = None,
+        rejected_draft_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, int]]:
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
@@ -333,6 +449,7 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         empty_reject_sample_count = 0
         skipped_sample_count = 0
         total_reject_count = 0
+        response_anchor_count = 0
         for batch_idx in range(batch_size):
             prompt_len = int(prompt_lengths[batch_idx].item())
             response_len = int(response_lengths[batch_idx].item())
@@ -361,6 +478,16 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                     anchors_resp = [-1] + rejects
                     boundaries_resp = rejects
 
+            if response_anchor_stride > 1 and anchors_resp:
+                anchor_boundary_pairs = list(zip(anchors_resp, boundaries_resp, strict=False))
+                anchor_boundary_pairs = [
+                    pair
+                    for pair_idx, pair in enumerate(anchor_boundary_pairs)
+                    if pair_idx % response_anchor_stride == 0 or pair_idx == len(anchor_boundary_pairs) - 1
+                ]
+                anchors_resp = [pair[0] for pair in anchor_boundary_pairs]
+                boundaries_resp = [pair[1] for pair in anchor_boundary_pairs]
+
             sample_anchors: list[int] = []
             sample_segment_lens: list[int] = []
             sample_row_starts: list[int] = []
@@ -378,6 +505,33 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
 
             if response_len > 0 and len(sample_anchors) == 0:
                 skipped_sample_count += 1
+            response_anchor_count += len(sample_anchors)
+
+            if (
+                rejected_draft_anchor_indices is not None
+                and rejected_draft_offsets is not None
+                and rejected_draft_mask is not None
+            ):
+                valid_len = prompt_len + response_len
+                rejected_count = rejected_draft_anchor_indices.shape[1]
+                existing_anchors = set(sample_anchors)
+                for item_idx in range(rejected_count):
+                    if not bool(rejected_draft_mask[batch_idx, item_idx].item()):
+                        continue
+                    offset = int(rejected_draft_offsets[batch_idx, item_idx].item())
+                    if offset <= 0 or offset >= draft_block_size:
+                        continue
+                    anchor_resp = int(rejected_draft_anchor_indices[batch_idx, item_idx].item())
+                    full_anchor = prompt_len - 1 if anchor_resp < 0 else prompt_len + anchor_resp
+                    if full_anchor < 0 or full_anchor >= min(valid_len, seq_len):
+                        continue
+                    if full_anchor in existing_anchors:
+                        continue
+                    sample_anchors.append(full_anchor)
+                    sample_segment_lens.append(0)
+                    sample_row_starts.append(full_anchor)
+                    existing_anchors.add(full_anchor)
+
             all_anchors.append(sample_anchors)
             all_segment_lens.append(sample_segment_lens)
             all_row_starts.append(sample_row_starts)
@@ -406,13 +560,108 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         else:
             valid_seq_lens = torch.full((batch_size,), seq_len, dtype=torch.long, device=device)
         opd_metrics = {
-            "valid_anchor_count": int(block_keep_mask.sum().item()),
+            "valid_anchor_count": response_anchor_count,
             "skipped_sample_count": skipped_sample_count,
             "empty_reject_sample_count": empty_reject_sample_count,
             "total_reject_count": total_reject_count,
             "sample_count": batch_size,
         }
         return anchor_positions, segment_lens, row_starts, block_keep_mask, valid_seq_lens, opd_metrics
+
+    def _collect_rejected_draft_log_probs(
+        self,
+        *,
+        draft_hidden: torch.Tensor,
+        output_embeddings: torch.nn.Module,
+        prompt_lengths: torch.LongTensor,
+        response_lengths: torch.LongTensor,
+        anchor_positions: torch.LongTensor,
+        block_keep_mask: torch.Tensor,
+        draft_block_size: int,
+        lm_head_chunk_size: int,
+        max_tokens_per_sample: Optional[int],
+        rejected_draft_anchor_indices: Optional[torch.LongTensor],
+        rejected_draft_offsets: Optional[torch.LongTensor],
+        rejected_draft_token_ids: Optional[torch.LongTensor],
+        rejected_draft_teacher_logprobs: Optional[torch.Tensor],
+        rejected_draft_mask: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size = int(prompt_lengths.shape[0])
+        rejected_width = 1
+        if rejected_draft_anchor_indices is not None and rejected_draft_anchor_indices.dim() >= 2:
+            rejected_width = max(1, int(rejected_draft_anchor_indices.shape[1]))
+
+        student_tensor = draft_hidden.new_zeros((batch_size, rejected_width), dtype=torch.float32)
+        teacher_tensor = draft_hidden.new_zeros((batch_size, rejected_width), dtype=torch.float32)
+        mask_tensor = torch.zeros((batch_size, rejected_width), dtype=torch.bool, device=draft_hidden.device)
+        if (
+            rejected_draft_anchor_indices is None
+            or rejected_draft_offsets is None
+            or rejected_draft_token_ids is None
+            or rejected_draft_teacher_logprobs is None
+            or rejected_draft_mask is None
+            or not bool(rejected_draft_mask.any())
+        ):
+            return student_tensor, teacher_tensor, mask_tensor
+
+        selected_batch_indices: list[int] = []
+        selected_draft_indices: list[int] = []
+        selected_token_ids: list[int] = []
+        selected_item_indices: list[tuple[int, int]] = []
+        selected_counts = [0 for _ in range(batch_size)]
+        for batch_idx in range(batch_size):
+            prompt_len = int(prompt_lengths[batch_idx].item())
+            response_len = int(response_lengths[batch_idx].item())
+            valid_len = prompt_len + response_len
+            for item_idx in range(rejected_width):
+                if not bool(rejected_draft_mask[batch_idx, item_idx].item()):
+                    continue
+                if max_tokens_per_sample is not None and selected_counts[batch_idx] >= max_tokens_per_sample:
+                    continue
+                offset = int(rejected_draft_offsets[batch_idx, item_idx].item())
+                token_id = int(rejected_draft_token_ids[batch_idx, item_idx].item())
+                if offset <= 0 or offset >= draft_block_size or token_id < 0:
+                    continue
+                anchor_resp = int(rejected_draft_anchor_indices[batch_idx, item_idx].item())
+                full_anchor = prompt_len - 1 if anchor_resp < 0 else prompt_len + anchor_resp
+                if full_anchor < 0 or full_anchor >= valid_len:
+                    continue
+                block_matches = (anchor_positions[batch_idx] == full_anchor) & block_keep_mask[batch_idx]
+                if not bool(block_matches.any()):
+                    continue
+                block_idx = int(torch.nonzero(block_matches, as_tuple=False)[0, 0].item())
+                selected_batch_indices.append(batch_idx)
+                selected_draft_indices.append(block_idx * draft_block_size + offset)
+                selected_token_ids.append(token_id)
+                selected_item_indices.append((batch_idx, item_idx))
+                selected_counts[batch_idx] += 1
+                teacher_tensor[batch_idx, item_idx] = rejected_draft_teacher_logprobs[
+                    batch_idx, item_idx
+                ].to(device=draft_hidden.device, dtype=torch.float32)
+                mask_tensor[batch_idx, item_idx] = True
+
+        if selected_batch_indices:
+            selected_item_batch_indices = torch.tensor(
+                [batch_idx for batch_idx, _ in selected_item_indices],
+                dtype=torch.long,
+                device=draft_hidden.device,
+            )
+            selected_item_column_indices = torch.tensor(
+                [item_idx for _, item_idx in selected_item_indices],
+                dtype=torch.long,
+                device=draft_hidden.device,
+            )
+            selected_log_probs, _ = self._compute_selected_lm_log_probs(
+                draft_hidden=draft_hidden,
+                output_embeddings=output_embeddings,
+                batch_indices=torch.tensor(selected_batch_indices, dtype=torch.long, device=draft_hidden.device),
+                draft_indices=torch.tensor(selected_draft_indices, dtype=torch.long, device=draft_hidden.device),
+                token_ids=torch.tensor(selected_token_ids, dtype=torch.long, device=draft_hidden.device),
+                chunk_size=lm_head_chunk_size,
+                calculate_entropy=False,
+            )
+            student_tensor[selected_item_batch_indices, selected_item_column_indices] = selected_log_probs
+        return student_tensor, teacher_tensor, mask_tensor
 
     def _forward_opd(
         self,
@@ -423,18 +672,36 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         prompt_lengths: torch.LongTensor,
         response_lengths: torch.LongTensor,
         reject_token_indices: torch.LongTensor,
+        rejected_draft_anchor_indices: Optional[torch.LongTensor] = None,
+        rejected_draft_offsets: Optional[torch.LongTensor] = None,
+        rejected_draft_token_ids: Optional[torch.LongTensor] = None,
+        rejected_draft_teacher_logprobs: Optional[torch.Tensor] = None,
+        rejected_draft_mask: Optional[torch.Tensor] = None,
         calculate_entropy: bool = False,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         if input_ids.dim() != 2:
             raise ValueError(f"DFLASH OPD requires padded 2D input_ids, got shape={tuple(input_ids.shape)}.")
 
+        profile_enabled = self._is_dflash_profiling_enabled()
+        self._maybe_sync_for_profile(profile_enabled, input_ids.device)
+        total_start_time = time.perf_counter()
+        teacher_forward_ms = 0.0
+        draft_forward_ms = 0.0
+        lm_head_ms = 0.0
+
         target_kwargs = dict(kwargs)
         target_kwargs.pop("dflash_prompt_lengths", None)
         target_kwargs.pop("dflash_response_lengths", None)
         target_kwargs.pop("dflash_reject_token_indices", None)
+        target_kwargs.pop("dflash_rejected_draft_anchor_indices", None)
+        target_kwargs.pop("dflash_rejected_draft_offsets", None)
+        target_kwargs.pop("dflash_rejected_draft_token_ids", None)
+        target_kwargs.pop("dflash_rejected_draft_teacher_logprobs", None)
+        target_kwargs.pop("dflash_rejected_draft_mask", None)
         target_kwargs.pop("dflash_calculate_entropy", None)
 
+        teacher_start_time = time.perf_counter()
         with torch.no_grad():
             teacher_outputs = self.main_model(
                 input_ids=input_ids,
@@ -448,10 +715,15 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
             if teacher_outputs.hidden_states is None:
                 raise RuntimeError("Teacher model did not return hidden states required by DFLASH draft.")
             target_hidden = self._extract_target_hidden(teacher_outputs.hidden_states)
+        self._maybe_sync_for_profile(profile_enabled, input_ids.device)
+        teacher_forward_ms = (time.perf_counter() - teacher_start_time) * 1000.0
 
         # SGLang DFLASH uses block_size as the total block length: one anchor
         # token plus block_size - 1 future-token predictions.
         draft_block_size = self._get_block_size()
+        lm_head_chunk_size = self._get_lm_head_chunk_size()
+        response_anchor_stride = self._get_response_anchor_stride()
+        rejected_draft_max_tokens_per_sample = self._get_rejected_draft_max_tokens_per_sample()
         anchor_positions, segment_lens, row_starts, block_keep_mask, valid_seq_lens, opd_metrics = (
             self._build_opd_anchor_plan(
                 input_ids=input_ids,
@@ -460,10 +732,18 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 response_lengths=response_lengths,
                 reject_token_indices=reject_token_indices,
                 draft_block_size=draft_block_size,
+                response_anchor_stride=response_anchor_stride,
+                rejected_draft_anchor_indices=rejected_draft_anchor_indices,
+                rejected_draft_offsets=rejected_draft_offsets,
+                rejected_draft_mask=rejected_draft_mask,
             )
         )
 
         batch_size, seq_len = input_ids.shape
+        max_blocks = int(anchor_positions.shape[1])
+        padded_block_count = batch_size * max_blocks
+        actual_block_count = block_keep_mask.sum()
+        draft_q_token_count = padded_block_count * draft_block_size
         if not bool(block_keep_mask.any()):
             trainable_param = next((param for param in self.draft_model.parameters() if param.requires_grad), None)
             if trainable_param is None:
@@ -484,7 +764,47 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 "dflash_opd_total_reject_count": log_probs_by_seq.new_tensor(opd_metrics["total_reject_count"]),
                 "dflash_opd_sample_count": log_probs_by_seq.new_tensor(opd_metrics["sample_count"]),
                 "dflash_opd_target_token_count": loss_mask_by_seq.sum(),
+                "dflash_rejected_draft_student_log_probs": log_probs_by_seq.new_zeros(
+                    (batch_size, 1), dtype=torch.float32
+                ),
+                "dflash_rejected_draft_teacher_log_probs": log_probs_by_seq.new_zeros(
+                    (batch_size, 1), dtype=torch.float32
+                ),
+                "dflash_rejected_draft_loss_mask": torch.zeros(
+                    (batch_size, 1), dtype=torch.bool, device=input_ids.device
+                ),
+                "dflash_opd_rejected_draft_token_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_actual_block_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_padded_block_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_max_blocks_per_sample": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_draft_q_token_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_response_lm_token_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_rejected_lm_token_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_selected_lm_token_count": log_probs_by_seq.new_tensor(0),
+                "dflash_opd_lm_head_chunk_size": log_probs_by_seq.new_tensor(lm_head_chunk_size),
+                "dflash_opd_response_anchor_stride": log_probs_by_seq.new_tensor(response_anchor_stride),
+                "dflash_opd_rejected_draft_max_tokens_per_sample": log_probs_by_seq.new_tensor(
+                    rejected_draft_max_tokens_per_sample or 0
+                ),
+                "dflash_opd_attention_impl_id": log_probs_by_seq.new_tensor(
+                    DFLASH_ATTENTION_IMPL_IDS.get(
+                        str(getattr(getattr(self.draft_model, "config", None), "_attn_implementation", "eager")),
+                        -1,
+                    )
+                ),
             }
+            if profile_enabled:
+                self._maybe_sync_for_profile(profile_enabled, input_ids.device)
+                output.update(
+                    {
+                        "dflash_opd_profile_teacher_forward_ms": log_probs_by_seq.new_tensor(teacher_forward_ms),
+                        "dflash_opd_profile_draft_forward_ms": log_probs_by_seq.new_tensor(0.0),
+                        "dflash_opd_profile_lm_head_ms": log_probs_by_seq.new_tensor(0.0),
+                        "dflash_opd_profile_total_forward_ms": log_probs_by_seq.new_tensor(
+                            (time.perf_counter() - total_start_time) * 1000.0
+                        ),
+                    }
+                )
             if calculate_entropy:
                 output["dflash_entropy"] = torch.zeros_like(log_probs_by_seq)
             return output
@@ -499,15 +819,32 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         draft_position_ids = self._create_position_ids_for_anchors(anchor_positions, block_size=draft_block_size)
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
 
-        attn_impl = getattr(getattr(self.draft_model, "config", None), "_attn_implementation", None)
+        draft_config = getattr(self.draft_model, "config", None)
+        attn_impl = str(getattr(draft_config, "_attn_implementation", "eager"))
         if attn_impl == "flex_attention":
-            draft_attention_mask = create_dflash_block_mask(
-                anchor_positions=anchor_positions,
-                block_keep_mask=block_keep_mask,
-                seq_len=seq_len,
-                block_size=draft_block_size,
-                device=input_ids.device,
-            )
+            try:
+                draft_attention_mask = create_dflash_block_mask(
+                    anchor_positions=anchor_positions,
+                    block_keep_mask=block_keep_mask,
+                    seq_len=seq_len,
+                    block_size=draft_block_size,
+                    device=input_ids.device,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to create flex_attention BlockMask for DFLASH OPD (%s); falling back to sdpa.",
+                    exc,
+                )
+                attn_impl = "sdpa"
+                if draft_config is not None:
+                    _set_config_attn_implementation(draft_config, attn_impl)
+                draft_attention_mask = create_dflash_sdpa_mask(
+                    anchor_positions=anchor_positions,
+                    block_keep_mask=block_keep_mask,
+                    seq_len=seq_len,
+                    block_size=draft_block_size,
+                    device=input_ids.device,
+                )
         else:
             draft_attention_mask = create_dflash_sdpa_mask(
                 anchor_positions=anchor_positions,
@@ -517,14 +854,43 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 device=input_ids.device,
             )
 
-        with self._draft_sdpa_context():
-            draft_outputs = self.draft_model(
-                position_ids=full_position_ids,
-                attention_mask=draft_attention_mask,
-                noise_embedding=noise_embedding,
-                target_hidden=target_hidden,
-                use_cache=False,
+        draft_start_time = time.perf_counter()
+        try:
+            with self._draft_sdpa_context():
+                draft_outputs = self.draft_model(
+                    position_ids=full_position_ids,
+                    attention_mask=draft_attention_mask,
+                    noise_embedding=noise_embedding,
+                    target_hidden=target_hidden,
+                    use_cache=False,
+                )
+        except RuntimeError as exc:
+            if attn_impl != "flex_attention" or self._is_oom_error(exc):
+                raise
+            logger.warning(
+                "DFLASH draft flex_attention forward failed (%s); retrying this micro-batch with sdpa.",
+                exc,
             )
+            attn_impl = "sdpa"
+            if draft_config is not None:
+                _set_config_attn_implementation(draft_config, attn_impl)
+            draft_attention_mask = create_dflash_sdpa_mask(
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                seq_len=seq_len,
+                block_size=draft_block_size,
+                device=input_ids.device,
+            )
+            with self._draft_sdpa_context():
+                draft_outputs = self.draft_model(
+                    position_ids=full_position_ids,
+                    attention_mask=draft_attention_mask,
+                    noise_embedding=noise_embedding,
+                    target_hidden=target_hidden,
+                    use_cache=False,
+                )
+        self._maybe_sync_for_profile(profile_enabled, input_ids.device)
+        draft_forward_ms = (time.perf_counter() - draft_start_time) * 1000.0
         draft_hidden = draft_outputs[0] if isinstance(draft_outputs, tuple) else draft_outputs
         if hasattr(draft_hidden, "last_hidden_state"):
             draft_hidden = draft_hidden.last_hidden_state
@@ -533,11 +899,17 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         if output_embeddings is None:
             raise RuntimeError("Main model output embeddings are required for composed DFLASH student logits.")
 
-        logits = output_embeddings(draft_hidden)
-        log_probs_by_seq = logits.new_zeros((batch_size, seq_len), dtype=torch.float32)
-        loss_mask_by_seq = logits.new_zeros((batch_size, seq_len), dtype=torch.float32)
-        entropy_by_seq = logits.new_zeros((batch_size, seq_len), dtype=torch.float32) if calculate_entropy else None
+        lm_head_start_time = time.perf_counter()
+        log_probs_by_seq = draft_hidden.new_zeros((batch_size, seq_len), dtype=torch.float32)
+        loss_mask_by_seq = draft_hidden.new_zeros((batch_size, seq_len), dtype=torch.float32)
+        entropy_by_seq = (
+            draft_hidden.new_zeros((batch_size, seq_len), dtype=torch.float32) if calculate_entropy else None
+        )
 
+        response_batch_indices: list[torch.Tensor] = []
+        response_draft_indices: list[torch.Tensor] = []
+        response_row_indices: list[torch.Tensor] = []
+        response_labels: list[torch.Tensor] = []
         for block_offset in range(1, draft_block_size):
             active_blocks = block_keep_mask & (segment_lens >= block_offset)
             if not bool(active_blocks.any()):
@@ -555,28 +927,96 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
             row_indices = row_indices[in_bounds]
             label_indices = label_indices[in_bounds]
             flat_draft_indices = anchor_block_indices * draft_block_size + block_offset
-            selected_logits = logits[batch_indices, flat_draft_indices, :]
-            selected_labels = input_ids[batch_indices, label_indices]
-            selected_log_probs_all = F.log_softmax(selected_logits.float(), dim=-1)
-            selected_log_probs = selected_log_probs_all.gather(dim=-1, index=selected_labels.unsqueeze(-1)).squeeze(-1)
-            log_probs_by_seq[batch_indices, row_indices] = selected_log_probs
-            loss_mask_by_seq[batch_indices, row_indices] = 1.0
-            if entropy_by_seq is not None:
-                selected_entropy = -(selected_log_probs_all.exp() * selected_log_probs_all).sum(dim=-1)
-                entropy_by_seq[batch_indices, row_indices] = selected_entropy
+            response_batch_indices.append(batch_indices)
+            response_draft_indices.append(flat_draft_indices)
+            response_row_indices.append(row_indices)
+            response_labels.append(input_ids[batch_indices, label_indices])
+
+        if response_batch_indices:
+            response_batch_tensor = torch.cat(response_batch_indices, dim=0)
+            response_draft_tensor = torch.cat(response_draft_indices, dim=0)
+            response_row_tensor = torch.cat(response_row_indices, dim=0)
+            response_label_tensor = torch.cat(response_labels, dim=0)
+            selected_log_probs, selected_entropy = self._compute_selected_lm_log_probs(
+                draft_hidden=draft_hidden,
+                output_embeddings=output_embeddings,
+                batch_indices=response_batch_tensor,
+                draft_indices=response_draft_tensor,
+                token_ids=response_label_tensor,
+                chunk_size=lm_head_chunk_size,
+                calculate_entropy=calculate_entropy,
+            )
+            log_probs_by_seq[response_batch_tensor, response_row_tensor] = selected_log_probs
+            loss_mask_by_seq[response_batch_tensor, response_row_tensor] = 1.0
+            if entropy_by_seq is not None and selected_entropy is not None:
+                entropy_by_seq[response_batch_tensor, response_row_tensor] = selected_entropy
+            response_lm_token_count = response_batch_tensor.numel()
+        else:
+            response_lm_token_count = 0
+
+        rejected_student_log_probs, rejected_teacher_log_probs, rejected_loss_mask = (
+            self._collect_rejected_draft_log_probs(
+                draft_hidden=draft_hidden,
+                output_embeddings=output_embeddings,
+                prompt_lengths=prompt_lengths,
+                response_lengths=response_lengths,
+                anchor_positions=anchor_positions,
+                block_keep_mask=block_keep_mask,
+                draft_block_size=draft_block_size,
+                lm_head_chunk_size=lm_head_chunk_size,
+                max_tokens_per_sample=rejected_draft_max_tokens_per_sample,
+                rejected_draft_anchor_indices=rejected_draft_anchor_indices,
+                rejected_draft_offsets=rejected_draft_offsets,
+                rejected_draft_token_ids=rejected_draft_token_ids,
+                rejected_draft_teacher_logprobs=rejected_draft_teacher_logprobs,
+                rejected_draft_mask=rejected_draft_mask,
+            )
+        )
+        self._maybe_sync_for_profile(profile_enabled, input_ids.device)
+        lm_head_ms = (time.perf_counter() - lm_head_start_time) * 1000.0
+        rejected_lm_token_count = rejected_loss_mask.sum()
+        selected_lm_token_count = loss_mask_by_seq.sum() + rejected_lm_token_count
 
         # Return a plain container so FSDP can discover tensors and attach
         # pre-backward hooks. A custom object can leave FSDP in IDLE at backward.
         output = {
             "dflash_log_probs": log_probs_by_seq,
             "dflash_loss_mask": loss_mask_by_seq,
-            "dflash_opd_valid_anchor_count": logits.new_tensor(opd_metrics["valid_anchor_count"]),
-            "dflash_opd_skipped_sample_count": logits.new_tensor(opd_metrics["skipped_sample_count"]),
-            "dflash_opd_empty_reject_sample_count": logits.new_tensor(opd_metrics["empty_reject_sample_count"]),
-            "dflash_opd_total_reject_count": logits.new_tensor(opd_metrics["total_reject_count"]),
-            "dflash_opd_sample_count": logits.new_tensor(opd_metrics["sample_count"]),
+            "dflash_opd_valid_anchor_count": draft_hidden.new_tensor(opd_metrics["valid_anchor_count"]),
+            "dflash_opd_skipped_sample_count": draft_hidden.new_tensor(opd_metrics["skipped_sample_count"]),
+            "dflash_opd_empty_reject_sample_count": draft_hidden.new_tensor(opd_metrics["empty_reject_sample_count"]),
+            "dflash_opd_total_reject_count": draft_hidden.new_tensor(opd_metrics["total_reject_count"]),
+            "dflash_opd_sample_count": draft_hidden.new_tensor(opd_metrics["sample_count"]),
             "dflash_opd_target_token_count": loss_mask_by_seq.sum(),
+            "dflash_rejected_draft_student_log_probs": rejected_student_log_probs,
+            "dflash_rejected_draft_teacher_log_probs": rejected_teacher_log_probs,
+            "dflash_rejected_draft_loss_mask": rejected_loss_mask,
+            "dflash_opd_rejected_draft_token_count": rejected_lm_token_count,
+            "dflash_opd_actual_block_count": actual_block_count.to(dtype=torch.float32),
+            "dflash_opd_padded_block_count": draft_hidden.new_tensor(padded_block_count),
+            "dflash_opd_max_blocks_per_sample": block_keep_mask.sum(dim=1).max().to(dtype=torch.float32),
+            "dflash_opd_draft_q_token_count": draft_hidden.new_tensor(draft_q_token_count),
+            "dflash_opd_response_lm_token_count": draft_hidden.new_tensor(response_lm_token_count),
+            "dflash_opd_rejected_lm_token_count": rejected_lm_token_count,
+            "dflash_opd_selected_lm_token_count": selected_lm_token_count,
+            "dflash_opd_lm_head_chunk_size": draft_hidden.new_tensor(lm_head_chunk_size),
+            "dflash_opd_response_anchor_stride": draft_hidden.new_tensor(response_anchor_stride),
+            "dflash_opd_rejected_draft_max_tokens_per_sample": draft_hidden.new_tensor(
+                rejected_draft_max_tokens_per_sample or 0
+            ),
+            "dflash_opd_attention_impl_id": draft_hidden.new_tensor(DFLASH_ATTENTION_IMPL_IDS.get(attn_impl, -1)),
         }
+        if profile_enabled:
+            output.update(
+                {
+                    "dflash_opd_profile_teacher_forward_ms": draft_hidden.new_tensor(teacher_forward_ms),
+                    "dflash_opd_profile_draft_forward_ms": draft_hidden.new_tensor(draft_forward_ms),
+                    "dflash_opd_profile_lm_head_ms": draft_hidden.new_tensor(lm_head_ms),
+                    "dflash_opd_profile_total_forward_ms": draft_hidden.new_tensor(
+                        (time.perf_counter() - total_start_time) * 1000.0
+                    ),
+                }
+            )
         if entropy_by_seq is not None:
             output["dflash_entropy"] = entropy_by_seq
         return output
@@ -594,6 +1034,11 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
         dflash_prompt_lengths: Optional[torch.LongTensor] = None,
         dflash_response_lengths: Optional[torch.LongTensor] = None,
         dflash_reject_token_indices: Optional[torch.LongTensor] = None,
+        dflash_rejected_draft_anchor_indices: Optional[torch.LongTensor] = None,
+        dflash_rejected_draft_offsets: Optional[torch.LongTensor] = None,
+        dflash_rejected_draft_token_ids: Optional[torch.LongTensor] = None,
+        dflash_rejected_draft_teacher_logprobs: Optional[torch.Tensor] = None,
+        dflash_rejected_draft_mask: Optional[torch.Tensor] = None,
         dflash_calculate_entropy: bool = False,
         **kwargs,
     ):
@@ -612,6 +1057,11 @@ class ComposedDFlashStudentForCausalLM(PreTrainedModel):
                 prompt_lengths=dflash_prompt_lengths,
                 response_lengths=dflash_response_lengths,
                 reject_token_indices=dflash_reject_token_indices,
+                rejected_draft_anchor_indices=dflash_rejected_draft_anchor_indices,
+                rejected_draft_offsets=dflash_rejected_draft_offsets,
+                rejected_draft_token_ids=dflash_rejected_draft_token_ids,
+                rejected_draft_teacher_logprobs=dflash_rejected_draft_teacher_logprobs,
+                rejected_draft_mask=dflash_rejected_draft_mask,
                 calculate_entropy=bool(dflash_calculate_entropy),
                 **kwargs,
             )

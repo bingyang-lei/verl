@@ -30,7 +30,7 @@ DRAFT_MODEL_PATH="/mnt/shared-storage-user/leihaodi/imo/SpecForge/outputs/qwen3-
 
 # /mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl 
 # /mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl
-TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl"
+TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl"
 TRAIN_JSONL_FILENAME="$(basename "$TRAIN_JSONL")"
 TRAIN_JSONL_NAME="${TRAIN_JSONL_FILENAME%.jsonl}"
 
@@ -66,6 +66,9 @@ save_freq=100
 STUDENT_MICRO_BATCH_SIZE_PER_GPU=2
 STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT + MAX_RESPONSE_LENGTH) ))
 USE_DYNAMIC_BSZ=True
+DFLASH_ATTENTION_IMPL="flex_attention"
+DFLASH_LM_HEAD_CHUNK_SIZE=2048
+DFLASH_RESPONSE_ANCHOR_STRIDE=1
 
 STUDENT_WORLD_SIZE=6
 
@@ -110,6 +113,9 @@ MODEL=(
     +actor_rollout_ref.model.override_config.verl_composed_dflash_student=True
     +actor_rollout_ref.model.override_config.verl_dflash_main_model_path="$MAIN_MODEL_PATH"
     +actor_rollout_ref.model.override_config.verl_dflash_draft_model_path="$DRAFT_MODEL_PATH"
+    +actor_rollout_ref.model.override_config.verl_dflash_attention_impl="$DFLASH_ATTENTION_IMPL"
+    +actor_rollout_ref.model.override_config.verl_dflash_lm_head_chunk_size=$DFLASH_LM_HEAD_CHUNK_SIZE
+    +actor_rollout_ref.model.override_config.verl_dflash_response_anchor_stride=$DFLASH_RESPONSE_ANCHOR_STRIDE
     actor_rollout_ref.model.enable_gradient_checkpointing=False
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=$USE_FUSED_KERNELS

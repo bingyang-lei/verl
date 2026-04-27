@@ -1,4 +1,4 @@
-<!-- # 原本的要求 -->
+# 原本的要求
 ## 这个项目的整体目标是：
 **online的训练投机解码中的draft model，teacher模型是主模型，student是使用draft model进行投机解码的主模型，训练时不加也不用计算ref loss，也不需要reward。teacher model路径：/mnt/shared-storage-user/p1-shared/Qwen/Qwen3-4B，draft model路径：/mnt/shared-storage-user/leihaodi/imo/SpecForge/outputs/qwen3-4b-dflash_data/epoch_5_step_295000，rollout使用sglang后端，rollout时使用draft model去加速**，启动sglang server的命令如下：
 ```
@@ -24,7 +24,7 @@ sglang在投机采样的情况下进行rollout生成，同时记下每个sample�
 ## 总结
 请你根据我的要求，对目前的opd框架进行修改，你可以修改/mnt/shared-storage-user/leihaodi/opd文件下面的任何东西，我使用的sglang后端就位于/mnt/shared-storage-user/leihaodi/opd/sglang-dflash。在借助anchor生成student_log_probs时，可以借鉴/mnt/shared-storage-user/leihaodi/imo/SpecForge/scripts/train_dflash.py中的做法，但注意它里面是不包括截断的，因此截断逻辑按我刚刚给你说的来进行。以及，我们计算loss的方式和/mnt/shared-storage-user/leihaodi/imo/SpecForge/scripts/train_dflash.py中也有所不同，不要学习它里面计算loss的方式，OPD的loss是distillation loss(teacher logprobs vs student logprobs)。
 
-<!-- # 现在的要求
+# 现在的要求
 上面那种实现虽然正确，但存在一个问题，就是，对于OPD训练来说，目标是让draft model尽可能接近主模型的分布，因此实际上draft model起草过程中，被拒绝的token才是最需要被学习，得到信号的，但上面那种方法，起草被拒绝的token，大部分在计算student_log_probs中，被截断机制拒绝了，这导致大部分信号都来自那些本来就学的好的token，这会导致训练效果变差。
 
-但如何解决这个问题，我存在犹豫，因为上面那种机制的好处是可以直接一整段一整段的计算student_log_prob和teacher_log_prob的差异，而且由于存在anchor，一个sample中也可以并行计算多个位置的student_log_prob，但如果换成想要得到被拒绝token的信号（比如现在起草16个token, 只接受9个, 最后7个都拒绝），那似乎就只能对于一个样本按顺序rollout来计算student_log_prob? 这样会不会非常慢？请你给我一些实现建议。 -->
+但如何解决这个问题，我存在犹豫，因为上面那种机制的好处是可以直接一整段一整段的计算student_log_prob和teacher_log_prob的差异，而且由于存在anchor，一个sample中也可以并行计算多个位置的student_log_prob，但如果换成想要得到被拒绝token的信号（比如现在起草16个token, 只接受9个, 最后7个都拒绝），那似乎就只能对于一个样本按顺序rollout来计算student_log_prob? 这样会不会非常慢？请你给我一些实现建议。

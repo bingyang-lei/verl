@@ -611,6 +611,14 @@ class SGLangHttpServer:
                     )
                 except Exception:
                     logger.exception("Failed to write DFLASH OPD outlier log for request %s.", request_id)
+        for dflash_meta_key in (
+            "dflash_rejected_draft_anchor_indices",
+            "dflash_rejected_draft_offsets",
+            "dflash_rejected_draft_token_ids",
+            "dflash_rejected_draft_teacher_logprobs",
+        ):
+            if dflash_meta_key in meta_info:
+                extra_fields[dflash_meta_key] = meta_info[dflash_meta_key]
         if prompt_logprobs is not None:
             _extract_prompt_logprobs_sglang(
                 meta_info=meta_info,

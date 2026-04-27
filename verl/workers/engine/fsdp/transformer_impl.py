@@ -969,6 +969,136 @@ class FSDPEngineWithLMHead(FSDPEngine):
         return normalized
 
     @staticmethod
+    def _normalize_dflash_rejected_draft_values(raw_values, batch_size: int, cast_fn) -> list[list]:
+        if raw_values is None:
+            return [[] for _ in range(batch_size)]
+        raw_values = tu.unwrap_non_tensor_data(raw_values)
+        if hasattr(raw_values, "tolist"):
+            raw_values = raw_values.tolist()
+        elif not isinstance(raw_values, (list, tuple)):
+            try:
+                raw_values = list(raw_values)
+            except TypeError:
+                pass
+        if isinstance(raw_values, (list, tuple)):
+            raw_values = [tu.unwrap_non_tensor_data(item) for item in raw_values]
+        if batch_size == 1 and (
+            not isinstance(raw_values, (list, tuple))
+            or (raw_values and all(not isinstance(item, (list, tuple)) for item in raw_values))
+        ):
+            raw_values = [raw_values]
+
+        normalized: list[list] = []
+        for item in raw_values:
+            item = tu.unwrap_non_tensor_data(item)
+            if item is None:
+                normalized.append([])
+            elif hasattr(item, "tolist"):
+                item = item.tolist()
+                if isinstance(item, list):
+                    normalized.append([cast_fn(x) for x in item])
+                else:
+                    normalized.append([cast_fn(item)])
+            elif isinstance(item, (list, tuple)):
+                normalized.append([cast_fn(x) for x in item])
+            else:
+                normalized.append([cast_fn(item)])
+        return normalized
+
+    @classmethod
+    def _build_dflash_rejected_draft_tensors(
+        cls,
+        *,
+        micro_batch: TensorDict,
+        batch_size: int,
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        anchors = cls._normalize_dflash_rejected_draft_values(
+            tu.get_non_tensor_data(
+                data=micro_batch, key="dflash_rejected_draft_anchor_indices", default=None
+            ),
+            batch_size=batch_size,
+            cast_fn=int,
+        )
+        offsets = cls._normalize_dflash_rejected_draft_values(
+            tu.get_non_tensor_data(
+                data=micro_batch, key="dflash_rejected_draft_offsets", default=None
+            ),
+            batch_size=batch_size,
+            cast_fn=int,
+        )
+        token_ids = cls._normalize_dflash_rejected_draft_values(
+            tu.get_non_tensor_data(
+                data=micro_batch, key="dflash_rejected_draft_token_ids", default=None
+            ),
+            batch_size=batch_size,
+            cast_fn=int,
+        )
+        teacher_logprobs = cls._normalize_dflash_rejected_draft_values(
+            tu.get_non_tensor_data(
+                data=micro_batch, key="dflash_rejected_draft_teacher_logprobs", default=None
+            ),
+            batch_size=batch_size,
+            cast_fn=float,
+        )
+
+        for key, values in (
+            ("anchor_indices", anchors),
+            ("offsets", offsets),
+            ("token_ids", token_ids),
+            ("teacher_logprobs", teacher_logprobs),
+        ):
+            if len(values) != batch_size:
+                raise ValueError(
+                    "DFLASH rejected draft metadata batch size mismatch: "
+                    f"{key} has {len(values)} entries for batch_size={batch_size}."
+                )
+
+        for sample_idx in range(batch_size):
+            lengths = {
+                len(anchors[sample_idx]),
+                len(offsets[sample_idx]),
+                len(token_ids[sample_idx]),
+                len(teacher_logprobs[sample_idx]),
+            }
+            if len(lengths) != 1:
+                raise ValueError(
+                    "DFLASH rejected draft metadata length mismatch for sample "
+                    f"{sample_idx}: anchors={len(anchors[sample_idx])}, "
+                    f"offsets={len(offsets[sample_idx])}, "
+                    f"token_ids={len(token_ids[sample_idx])}, "
+                    f"teacher_logprobs={len(teacher_logprobs[sample_idx])}."
+                )
+
+        max_items = max((len(item) for item in anchors), default=0)
+        width = max(max_items, 1)
+        anchor_tensor = torch.full((batch_size, width), -2, dtype=torch.long, device=device)
+        offset_tensor = torch.full((batch_size, width), -1, dtype=torch.long, device=device)
+        token_tensor = torch.full((batch_size, width), -1, dtype=torch.long, device=device)
+        teacher_tensor = torch.zeros((batch_size, width), dtype=torch.float32, device=device)
+        mask_tensor = torch.zeros((batch_size, width), dtype=torch.bool, device=device)
+
+        for sample_idx in range(batch_size):
+            count = len(anchors[sample_idx])
+            if count == 0:
+                continue
+            anchor_tensor[sample_idx, :count] = torch.tensor(anchors[sample_idx], dtype=torch.long, device=device)
+            offset_tensor[sample_idx, :count] = torch.tensor(offsets[sample_idx], dtype=torch.long, device=device)
+            token_tensor[sample_idx, :count] = torch.tensor(token_ids[sample_idx], dtype=torch.long, device=device)
+            teacher_tensor[sample_idx, :count] = torch.tensor(
+                teacher_logprobs[sample_idx], dtype=torch.float32, device=device
+            )
+            mask_tensor[sample_idx, :count] = True
+
+        return {
+            "dflash_rejected_draft_anchor_indices": anchor_tensor,
+            "dflash_rejected_draft_offsets": offset_tensor,
+            "dflash_rejected_draft_token_ids": token_tensor,
+            "dflash_rejected_draft_teacher_logprobs": teacher_tensor,
+            "dflash_rejected_draft_mask": mask_tensor,
+        }
+
+    @staticmethod
     def _nested_to_padded_tensor_no_kernel(nested_tensor: torch.Tensor, padding: int, output_size: tuple[int, ...]):
         """Pad jagged nested tensors without calling aten::to_padded_tensor.
 
@@ -1126,6 +1256,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "dflash_prompt_lengths": prompt_lengths,
             "dflash_response_lengths": response_lengths,
             "dflash_reject_token_indices": reject_tensor,
+            **self._build_dflash_rejected_draft_tensors(
+                micro_batch=micro_batch,
+                batch_size=batch_size,
+                device=input_ids.device,
+            ),
             "dflash_calculate_entropy": tu.get_non_tensor_data(
                 data=micro_batch, key="calculate_entropy", default=False
             ),
@@ -1281,10 +1416,20 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 dflash_log_probs = output.get("dflash_log_probs")
                 dflash_entropy = output.get("dflash_entropy")
                 dflash_loss_mask = output.get("dflash_loss_mask")
+                dflash_rejected_draft_student_log_probs = output.get("dflash_rejected_draft_student_log_probs")
+                dflash_rejected_draft_teacher_log_probs = output.get("dflash_rejected_draft_teacher_log_probs")
+                dflash_rejected_draft_loss_mask = output.get("dflash_rejected_draft_loss_mask")
             else:
                 dflash_log_probs = getattr(output, "dflash_log_probs", None)
                 dflash_entropy = getattr(output, "dflash_entropy", None)
                 dflash_loss_mask = getattr(output, "dflash_loss_mask", None)
+                dflash_rejected_draft_student_log_probs = getattr(
+                    output, "dflash_rejected_draft_student_log_probs", None
+                )
+                dflash_rejected_draft_teacher_log_probs = getattr(
+                    output, "dflash_rejected_draft_teacher_log_probs", None
+                )
+                dflash_rejected_draft_loss_mask = getattr(output, "dflash_rejected_draft_loss_mask", None)
 
             if dflash_log_probs is None:
                 raise RuntimeError("Composed DFLASH OPD forward did not return dflash_log_probs.")
@@ -1310,6 +1455,42 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 "log_probs": format_dflash_sequence_output(dflash_log_probs),
                 "opd_loss_mask": format_dflash_sequence_output(dflash_loss_mask),
             }
+            if dflash_rejected_draft_student_log_probs is not None:
+                model_output["opd_rejected_draft_student_log_probs"] = dflash_rejected_draft_student_log_probs
+            if dflash_rejected_draft_teacher_log_probs is not None:
+                model_output["opd_rejected_draft_teacher_log_probs"] = dflash_rejected_draft_teacher_log_probs
+            if dflash_rejected_draft_loss_mask is not None:
+                model_output["opd_rejected_draft_loss_mask"] = dflash_rejected_draft_loss_mask
+            for source_key, output_key in (
+                ("dflash_opd_valid_anchor_count", "opd_valid_anchor_count"),
+                ("dflash_opd_skipped_sample_count", "opd_skipped_sample_count"),
+                ("dflash_opd_empty_reject_sample_count", "opd_empty_reject_sample_count"),
+                ("dflash_opd_total_reject_count", "opd_total_reject_count"),
+                ("dflash_opd_sample_count", "opd_sample_count"),
+                ("dflash_opd_target_token_count", "opd_target_token_count"),
+                ("dflash_opd_rejected_draft_token_count", "opd_rejected_draft_token_count"),
+                ("dflash_opd_actual_block_count", "opd_actual_block_count"),
+                ("dflash_opd_padded_block_count", "opd_padded_block_count"),
+                ("dflash_opd_max_blocks_per_sample", "opd_max_blocks_per_sample"),
+                ("dflash_opd_draft_q_token_count", "opd_draft_q_token_count"),
+                ("dflash_opd_response_lm_token_count", "opd_response_lm_token_count"),
+                ("dflash_opd_rejected_lm_token_count", "opd_rejected_lm_token_count"),
+                ("dflash_opd_selected_lm_token_count", "opd_selected_lm_token_count"),
+                ("dflash_opd_lm_head_chunk_size", "opd_lm_head_chunk_size"),
+                ("dflash_opd_response_anchor_stride", "opd_response_anchor_stride"),
+                (
+                    "dflash_opd_rejected_draft_max_tokens_per_sample",
+                    "opd_rejected_draft_max_tokens_per_sample",
+                ),
+                ("dflash_opd_attention_impl_id", "opd_attention_impl_id"),
+                ("dflash_opd_profile_teacher_forward_ms", "opd_profile_teacher_forward_ms"),
+                ("dflash_opd_profile_draft_forward_ms", "opd_profile_draft_forward_ms"),
+                ("dflash_opd_profile_lm_head_ms", "opd_profile_lm_head_ms"),
+                ("dflash_opd_profile_total_forward_ms", "opd_profile_total_forward_ms"),
+            ):
+                value = output.get(source_key) if isinstance(output, dict) else getattr(output, source_key, None)
+                if value is not None:
+                    model_output[output_key] = value
             calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
             if calculate_entropy:
                 if dflash_entropy is None:
@@ -1464,8 +1645,19 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
 
+            def keep_postprocess_model_output(value: object) -> bool:
+                if not isinstance(value, torch.Tensor):
+                    return False
+                # Scalar diagnostics are already represented in metrics. The engine
+                # postprocessor only knows how to rebuild per-sample tensor outputs.
+                return value.dim() > 0
+
             output = {
-                "model_output": model_output,
+                "model_output": {
+                    key: value
+                    for key, value in model_output.items()
+                    if keep_postprocess_model_output(value)
+                },
                 "loss": loss.detach().item(),
                 "metrics": metrics,
             }

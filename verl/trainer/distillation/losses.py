@@ -179,12 +179,79 @@ def compute_opd_distillation_metrics(
         "opd_total_reject_count": "distillation/opd_total_reject_count",
         "opd_sample_count": "distillation/opd_sample_count",
         "opd_target_token_count": "distillation/opd_target_token_count",
+        "opd_rejected_draft_token_count": "distillation/opd_rejected_draft_token_count",
+        "opd_actual_block_count": "distillation/opd_actual_block_count",
+        "opd_padded_block_count": "distillation/opd_padded_block_count",
+        "opd_draft_q_token_count": "distillation/opd_draft_q_token_count",
+        "opd_response_lm_token_count": "distillation/opd_response_lm_token_count",
+        "opd_rejected_lm_token_count": "distillation/opd_rejected_lm_token_count",
+        "opd_selected_lm_token_count": "distillation/opd_selected_lm_token_count",
+        "opd_profile_teacher_forward_ms": "distillation/opd_profile_teacher_forward_ms",
+        "opd_profile_draft_forward_ms": "distillation/opd_profile_draft_forward_ms",
+        "opd_profile_lm_head_ms": "distillation/opd_profile_lm_head_ms",
+        "opd_profile_total_forward_ms": "distillation/opd_profile_total_forward_ms",
     }
     for source_key, metric_key in sum_metric_keys.items():
         value = model_output.get(source_key)
         if value is not None:
             metrics[metric_key] = Metric(AggregationType.SUM, value)
+    max_metric_keys = {
+        "opd_max_blocks_per_sample": "distillation/opd_max_blocks_per_sample",
+    }
+    for source_key, metric_key in max_metric_keys.items():
+        value = model_output.get(source_key)
+        if value is not None:
+            metrics[metric_key] = Metric(AggregationType.MAX, value)
+    mean_metric_keys = {
+        "opd_lm_head_chunk_size": "distillation/opd_lm_head_chunk_size",
+        "opd_response_anchor_stride": "distillation/opd_response_anchor_stride",
+        "opd_rejected_draft_max_tokens_per_sample": "distillation/opd_rejected_draft_max_tokens_per_sample",
+        "opd_attention_impl_id": "distillation/opd_attention_impl_id",
+    }
+    for source_key, metric_key in mean_metric_keys.items():
+        value = model_output.get(source_key)
+        if value is not None:
+            metrics[metric_key] = Metric(AggregationType.MEAN, value)
+    selected_lm_token_count = model_output.get("opd_selected_lm_token_count")
+    draft_q_token_count = model_output.get("opd_draft_q_token_count")
+    if selected_lm_token_count is not None and draft_q_token_count is not None and draft_q_token_count.item() > 0:
+        metrics["distillation/opd_lm_head_selected_ratio"] = Metric(
+            AggregationType.MEAN, selected_lm_token_count.to(torch.float32) / draft_q_token_count.to(torch.float32)
+        )
     return metrics
+
+
+def get_rejected_draft_distillation_stream(
+    model_output: dict,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    mask = model_output.get("opd_rejected_draft_loss_mask")
+    if mask is None:
+        return None
+
+    student_log_probs = model_output.get("opd_rejected_draft_student_log_probs")
+    teacher_log_probs = model_output.get("opd_rejected_draft_teacher_log_probs")
+    if student_log_probs is None or teacher_log_probs is None:
+        raise RuntimeError(
+            "Rejected DFLASH draft loss mask is present, but student or teacher logprobs are missing."
+        )
+
+    def flatten_nested(tensor: torch.Tensor) -> torch.Tensor:
+        if getattr(tensor, "is_nested", False):
+            return tensor.values()
+        return tensor
+
+    mask = flatten_nested(mask).bool()
+    student_log_probs = flatten_nested(student_log_probs)
+    teacher_log_probs = flatten_nested(teacher_log_probs)
+    if student_log_probs.shape != teacher_log_probs.shape or student_log_probs.shape != mask.shape:
+        raise ValueError(
+            "Rejected DFLASH draft stream shape mismatch: "
+            f"student={tuple(student_log_probs.shape)}, teacher={tuple(teacher_log_probs.shape)}, "
+            f"mask={tuple(mask.shape)}."
+        )
+    if not bool(mask.any()):
+        return None
+    return student_log_probs, teacher_log_probs, mask
 
 
 def compute_topk_loss(
@@ -269,6 +336,10 @@ def distillation_ppo_loss(
 
     # Called as logits processor
     if student_logits is not None:
+        if model_output is not None and get_rejected_draft_distillation_stream(model_output) is not None:
+            raise NotImplementedError(
+                "DFLASH rejected draft token training is not supported with forward_kl_topk."
+            )
         return compute_topk_loss(config, distillation_config, data, student_logits, data_format)
 
     # Called as final policy loss
@@ -306,6 +377,13 @@ def distillation_loss(
     """
     assert distillation_config is not None
     loss_config: DistillationLossConfig = distillation_config.distillation_loss
+    rejected_draft_stream = get_rejected_draft_distillation_stream(model_output)
+    if rejected_draft_stream is not None and loss_config.loss_mode == "forward_kl_topk":
+        raise NotImplementedError("DFLASH rejected draft token training is not supported with forward_kl_topk.")
+    if rejected_draft_stream is not None and loss_config.use_policy_gradient:
+        raise NotImplementedError(
+            "DFLASH rejected draft token training is not supported when use_policy_gradient=True."
+        )
     distillation_loss_fn = get_distillation_loss_fn(loss_config.loss_mode)
     distillation_losses, distillation_metrics = distillation_loss_fn(
         config=config,
@@ -341,7 +419,29 @@ def distillation_loss(
         # clamping min is for k1 loss which can be negative
         distillation_losses = distillation_losses.clamp(min=-loss_config.loss_max_clamp, max=loss_config.loss_max_clamp)
 
-    if not bool(effective_response_mask.any()):
+    rejected_draft_losses = None
+    rejected_draft_mask = None
+    if rejected_draft_stream is not None:
+        rejected_student_log_probs, rejected_teacher_log_probs, rejected_draft_mask = rejected_draft_stream
+        rejected_draft_losses = kl_penalty(
+            logprob=rejected_student_log_probs,
+            ref_logprob=rejected_teacher_log_probs,
+            kl_penalty=loss_config.loss_mode,
+        )
+        if loss_config.loss_max_clamp is not None:
+            rejected_draft_losses = rejected_draft_losses.clamp(
+                min=-loss_config.loss_max_clamp,
+                max=loss_config.loss_max_clamp,
+            )
+        rejected_valid_losses = rejected_draft_losses[rejected_draft_mask]
+        distillation_metrics["distillation/rejected_draft_token_count"] = Metric(
+            AggregationType.SUM, rejected_draft_mask.sum().to(torch.float32)
+        )
+        distillation_metrics["distillation/rejected_draft_loss"] = Metric(
+            AggregationType.MEAN, rejected_valid_losses.mean()
+        )
+
+    if not bool(effective_response_mask.any()) and rejected_draft_losses is None:
         if "log_probs" in model_output:
             zero_loss = no_padding_2_padding(model_output["log_probs"], data).sum() * 0.0
         else:
@@ -371,12 +471,30 @@ def distillation_loss(
         distillation_metrics.update(pg_metrics)
     else:
         # Directly backpropagate distillation loss as a supervised loss, as in https://arxiv.org/abs/2306.13649.
-        distillation_loss = agg_loss(
-            loss_mat=distillation_losses,
-            loss_mask=effective_response_mask,
-            loss_agg_mode=loss_agg_mode,
-            **config.global_batch_info,
-        )
+        if rejected_draft_losses is None:
+            distillation_loss = agg_loss(
+                loss_mat=distillation_losses,
+                loss_mask=effective_response_mask,
+                loss_agg_mode=loss_agg_mode,
+                **config.global_batch_info,
+            )
+        else:
+            response_weight = float(getattr(loss_config, "response_stream_weight", 1.0))
+            rejected_weight = float(getattr(loss_config, "rejected_draft_stream_weight", 1.0))
+            response_count = effective_response_mask.sum().to(dtype=distillation_losses.dtype)
+            rejected_count = rejected_draft_mask.sum().to(dtype=distillation_losses.dtype)
+            response_sum = (distillation_losses * effective_response_mask).sum()
+            rejected_sum = (rejected_draft_losses * rejected_draft_mask).sum()
+            denom = response_weight * response_count + rejected_weight * rejected_count
+            if denom.item() <= 0:
+                distillation_loss = (response_sum + rejected_sum) * 0.0
+            else:
+                distillation_loss = (
+                    response_weight * response_sum + rejected_weight * rejected_sum
+                ) / denom
+            distillation_metrics["distillation/combined_token_count"] = Metric(
+                AggregationType.SUM, response_count.detach() + rejected_count.detach()
+            )
 
     return distillation_loss, distillation_metrics
 

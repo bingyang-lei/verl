@@ -251,12 +251,24 @@ class AgentLoopOutput(BaseModel):
             output["extra_fields"].pop("teacher_logprobs", None),
         )
         dflash_reject_token_indices = output["extra_fields"].pop("dflash_reject_token_indices", None)
+        dflash_rejected_draft_fields = {
+            key: output["extra_fields"].pop(key, None)
+            for key in (
+                "dflash_rejected_draft_anchor_indices",
+                "dflash_rejected_draft_offsets",
+                "dflash_rejected_draft_token_ids",
+                "dflash_rejected_draft_teacher_logprobs",
+            )
+        }
         if teacher_ids is not None:
             output["teacher_ids"] = teacher_ids
         if teacher_logprobs is not None:
             output["teacher_logprobs"] = teacher_logprobs
         if dflash_reject_token_indices is not None:
             output["dflash_reject_token_indices"] = dflash_reject_token_indices
+        for key, value in dflash_rejected_draft_fields.items():
+            if value is not None:
+                output[key] = value
         return output
 
 
