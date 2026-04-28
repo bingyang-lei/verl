@@ -714,7 +714,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 dflash_draft_only=dflash_draft_only,
             )
 
-        await self.rollout.update_weights(
+        sync_stats = await self.rollout.update_weights(
             per_tensor_param,
             peft_config=peft_config,
             base_sync_done=True,
@@ -736,6 +736,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         self.base_sync_done = True
         set_expandable_segments(True)
+        return sync_stats
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):

@@ -639,6 +639,9 @@ class FSDPEngine(BaseEngine):
     def get_context_parallel_group(self):
         raise NotImplementedError
 
+    def _compute_extra_global_batch_info(self, data: TensorDict) -> dict[str, float]:
+        return {}
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
@@ -650,6 +653,9 @@ class FSDPEngine(BaseEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        extra_global_batch_info = self._compute_extra_global_batch_info(data)
+        if extra_global_batch_info:
+            tu.assign_non_tensor(data, **extra_global_batch_info)
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
@@ -945,6 +951,55 @@ class FSDPEngineWithLMHead(FSDPEngine):
         while module is not None and hasattr(module, "module"):
             module = module.module
         return module is not None and module.__class__.__name__ == "ComposedDFlashStudentForCausalLM"
+
+    def _get_dflash_rejected_draft_max_tokens_per_sample(self) -> Optional[int]:
+        value = getattr(self.model_config.hf_config, "verl_dflash_rejected_draft_max_tokens_per_sample", None)
+        if value is None:
+            value = os.getenv("VERL_DFLASH_REJECTED_DRAFT_MAX_TOKENS_PER_SAMPLE")
+        if value is None or str(value).lower() in {"", "none", "null"}:
+            return None
+        value = int(value)
+        if value <= 0:
+            raise ValueError(f"verl_dflash_rejected_draft_max_tokens_per_sample must be positive, got {value}.")
+        return value
+
+    @classmethod
+    def _count_dflash_rejected_draft_tokens(
+        cls,
+        raw_token_ids,
+        *,
+        batch_size: int,
+        max_tokens_per_sample: Optional[int],
+    ) -> int:
+        token_ids = cls._normalize_dflash_rejected_draft_values(raw_token_ids, batch_size=batch_size, cast_fn=int)
+        if len(token_ids) != batch_size:
+            raise ValueError(
+                "DFLASH rejected draft metadata batch size mismatch: "
+                f"token_ids has {len(token_ids)} entries for batch_size={batch_size}."
+            )
+        count = 0
+        for sample_token_ids in token_ids:
+            valid_count = sum(1 for token_id in sample_token_ids if token_id >= 0)
+            if max_tokens_per_sample is not None:
+                valid_count = min(valid_count, max_tokens_per_sample)
+            count += valid_count
+        return count
+
+    def _compute_extra_global_batch_info(self, data: TensorDict) -> dict[str, float]:
+        if not self._is_composed_dflash_module():
+            return {}
+        raw_token_ids = tu.get_non_tensor_data(data=data, key="dflash_rejected_draft_token_ids", default=None)
+        batch_size = int(data.batch_size[0])
+        local_count = self._count_dflash_rejected_draft_tokens(
+            raw_token_ids,
+            batch_size=batch_size,
+            max_tokens_per_sample=self._get_dflash_rejected_draft_max_tokens_per_sample(),
+        )
+        global_count = torch.tensor(float(local_count), dtype=torch.float32, device=get_device_id())
+        torch.distributed.all_reduce(
+            global_count, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+        )
+        return {"opd_rejected_draft_batch_num_tokens": float(global_count.item())}
 
     @staticmethod
     def _normalize_dflash_reject_indices(raw_indices, batch_size: int) -> list[list[int]]:
@@ -1469,24 +1524,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 ("dflash_opd_sample_count", "opd_sample_count"),
                 ("dflash_opd_target_token_count", "opd_target_token_count"),
                 ("dflash_opd_rejected_draft_token_count", "opd_rejected_draft_token_count"),
-                ("dflash_opd_actual_block_count", "opd_actual_block_count"),
-                ("dflash_opd_padded_block_count", "opd_padded_block_count"),
-                ("dflash_opd_max_blocks_per_sample", "opd_max_blocks_per_sample"),
-                ("dflash_opd_draft_q_token_count", "opd_draft_q_token_count"),
-                ("dflash_opd_response_lm_token_count", "opd_response_lm_token_count"),
-                ("dflash_opd_rejected_lm_token_count", "opd_rejected_lm_token_count"),
-                ("dflash_opd_selected_lm_token_count", "opd_selected_lm_token_count"),
-                ("dflash_opd_lm_head_chunk_size", "opd_lm_head_chunk_size"),
-                ("dflash_opd_response_anchor_stride", "opd_response_anchor_stride"),
-                (
-                    "dflash_opd_rejected_draft_max_tokens_per_sample",
-                    "opd_rejected_draft_max_tokens_per_sample",
-                ),
-                ("dflash_opd_attention_impl_id", "opd_attention_impl_id"),
-                ("dflash_opd_profile_teacher_forward_ms", "opd_profile_teacher_forward_ms"),
-                ("dflash_opd_profile_draft_forward_ms", "opd_profile_draft_forward_ms"),
-                ("dflash_opd_profile_lm_head_ms", "opd_profile_lm_head_ms"),
-                ("dflash_opd_profile_total_forward_ms", "opd_profile_total_forward_ms"),
             ):
                 value = output.get(source_key) if isinstance(output, dict) else getattr(output, source_key, None)
                 if value is not None:

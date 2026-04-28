@@ -340,3 +340,99 @@ def test_combined_k3_loss_includes_rejected_draft_tokens():
     )
     assert torch.allclose(loss, torch.cat([response_losses, rejected_losses]).mean())
     assert metrics["distillation/rejected_draft_token_count"].values == [2.0]
+
+
+def _single_sample_combined_loss(response_student, response_teacher, rejected_student, rejected_teacher, global_info):
+    response_student = torch.tensor(response_student, dtype=torch.float32)
+    response_teacher = torch.tensor(response_teacher, dtype=torch.float32)
+    rejected_student = torch.tensor(rejected_student, dtype=torch.float32)
+    rejected_teacher = torch.tensor(rejected_teacher, dtype=torch.float32)
+    data = TensorDict(
+        {
+            "prompts": torch.tensor([[1]], dtype=torch.long),
+            "responses": torch.tensor([[2, 3]], dtype=torch.long),
+            "attention_mask": torch.tensor([[1, 1, 1]], dtype=torch.long),
+            "response_mask": torch.tensor([[1, 1]], dtype=torch.long),
+            "teacher_logprobs": torch.cat([response_teacher, torch.tensor([0.0])]).unsqueeze(0),
+        },
+        batch_size=[1],
+    )
+    model_output = {
+        "log_probs": torch.cat([response_student, torch.tensor([0.0])]),
+        "opd_loss_mask": torch.tensor([1.0, 1.0, 0.0], dtype=torch.float32),
+        "opd_rejected_draft_student_log_probs": rejected_student.unsqueeze(0),
+        "opd_rejected_draft_teacher_log_probs": rejected_teacher.unsqueeze(0),
+        "opd_rejected_draft_loss_mask": torch.tensor([[True, True]]),
+    }
+    config = SimpleNamespace(loss_agg_mode="token-mean", global_batch_info=global_info)
+    loss_config = SimpleNamespace(
+        loss_mode="k3",
+        loss_max_clamp=None,
+        use_policy_gradient=False,
+        response_stream_weight=1.0,
+        rejected_draft_stream_weight=1.0,
+    )
+    distillation_config = SimpleNamespace(distillation_loss=loss_config)
+    loss, _ = distillation_loss(config, distillation_config, model_output, data)
+    numerator = torch.cat(
+        [
+            kl_penalty(response_student, response_teacher, "k3"),
+            kl_penalty(rejected_student, rejected_teacher, "k3"),
+        ]
+    ).sum()
+    return loss, numerator
+
+
+def test_combined_k3_loss_is_invariant_to_micro_batch_splits():
+    global_info = {
+        "dp_size": 1,
+        "batch_num_tokens": 4,
+        "opd_rejected_draft_batch_num_tokens": 4,
+    }
+    loss_a, numerator_a = _single_sample_combined_loss(
+        [-0.4, -0.9], [-0.5, -0.7], [-1.1, -0.8], [-0.6, -1.2], global_info
+    )
+    loss_b, numerator_b = _single_sample_combined_loss(
+        [-0.3, -1.2], [-0.4, -0.9], [-0.7, -1.4], [-0.8, -1.0], global_info
+    )
+
+    expected = (numerator_a + numerator_b) / 8
+    assert torch.allclose(loss_a + loss_b, expected)
+
+
+def test_combined_k3_loss_dp_scaled_average_matches_global_mean():
+    global_info = {
+        "dp_size": 2,
+        "batch_num_tokens": 4,
+        "opd_rejected_draft_batch_num_tokens": 4,
+    }
+    rank0_loss, numerator_a = _single_sample_combined_loss(
+        [-0.4, -0.9], [-0.5, -0.7], [-1.1, -0.8], [-0.6, -1.2], global_info
+    )
+    rank1_loss, numerator_b = _single_sample_combined_loss(
+        [-0.3, -1.2], [-0.4, -0.9], [-0.7, -1.4], [-0.8, -1.0], global_info
+    )
+
+    expected = (numerator_a + numerator_b) / 8
+    assert torch.allclose((rank0_loss + rank1_loss) / 2, expected)
+
+
+def test_count_dflash_rejected_draft_tokens_respects_empty_values_and_limit():
+    assert (
+        FSDPEngineWithLMHead._count_dflash_rejected_draft_tokens(
+            [[1, 2], [], [3, -1]], batch_size=3, max_tokens_per_sample=None
+        )
+        == 3
+    )
+    assert (
+        FSDPEngineWithLMHead._count_dflash_rejected_draft_tokens(
+            [[1, 2], [], [3, -1]], batch_size=3, max_tokens_per_sample=1
+        )
+        == 2
+    )
+    assert (
+        FSDPEngineWithLMHead._count_dflash_rejected_draft_tokens(
+            None, batch_size=3, max_tokens_per_sample=None
+        )
+        == 0
+    )

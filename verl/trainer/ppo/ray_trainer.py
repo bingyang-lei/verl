@@ -19,6 +19,7 @@ This trainer supports model-agonistic model initialization with huggingface
 """
 
 import json
+import math
 import os
 import uuid
 from collections import defaultdict
@@ -28,7 +29,7 @@ from typing import Any, Optional
 
 import numpy as np
 import torch
-from omegaconf import OmegaConf, open_dict
+from omegaconf import ListConfig, OmegaConf, open_dict
 from torch.utils.data import Dataset, Sampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
@@ -315,9 +316,78 @@ class RayPPOTrainer:
 
         self.use_prefix_grouper = self.config.actor_rollout_ref.actor.get("use_prefix_grouper", False)
 
+        self.rollout_speed_test_only = bool(self.config.trainer.get("rollout_speed_test_only", False))
+
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
         self.checkpoint_manager = None
+
+    @staticmethod
+    def _as_path_list(paths) -> list[str]:
+        if isinstance(paths, (list, tuple, ListConfig)):
+            return [str(path) for path in paths]
+        return [str(paths)]
+
+    @staticmethod
+    def _speed_test_name_from_path(path: str, used_names: set[str]) -> str:
+        name = os.path.splitext(os.path.basename(str(path)))[0]
+        for suffix in ("_user_prompt", "_128"):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
+        safe_name = "".join(ch if ch.isalnum() else "_" for ch in name.lower()).strip("_")
+        while "__" in safe_name:
+            safe_name = safe_name.replace("__", "_")
+        safe_name = safe_name or "benchmark"
+        base_name = safe_name
+        suffix_id = 2
+        while safe_name in used_names:
+            safe_name = f"{base_name}_{suffix_id}"
+            suffix_id += 1
+        used_names.add(safe_name)
+        return safe_name
+
+    @staticmethod
+    def _concat_rollout_non_tensor_outputs(outputs: list[DataProto]) -> DataProto:
+        merged_non_tensor_batch: dict[str, list[np.ndarray]] = defaultdict(list)
+        for output in outputs:
+            for key, value in output.non_tensor_batch.items():
+                merged_non_tensor_batch[key].append(value)
+        merged_non_tensor_batch = {
+            key: np.concatenate(values, axis=0) for key, values in merged_non_tensor_batch.items()
+        }
+        return DataProto(batch=None, non_tensor_batch=merged_non_tensor_batch, meta_info={})
+
+    def _create_rollout_speed_test_dataloaders(self, create_rl_dataset, collate_fn, num_workers: int):
+        val_files = self._as_path_list(self.config.data.val_files)
+        assert len(val_files) > 0, "rollout speed test requires at least one data.val_files entry."
+
+        val_batch_size_config = self.config.data.val_batch_size
+        used_names: set[str] = set()
+        self.rollout_speed_test_dataloaders = []
+        for path in val_files:
+            dataset = create_rl_dataset(
+                [path],
+                self.config.data,
+                self.tokenizer,
+                self.processor,
+                is_train=False,
+                max_samples=self.config.data.get("val_max_samples", -1),
+            )
+            assert len(dataset) > 0, f"Rollout speed test dataset is empty: {path}"
+            val_batch_size = val_batch_size_config if val_batch_size_config is not None else len(dataset)
+            dataloader = StatefulDataLoader(
+                dataset=dataset,
+                batch_size=val_batch_size,
+                num_workers=num_workers,
+                shuffle=self.config.data.get("validation_shuffle", True),
+                drop_last=False,
+                collate_fn=collate_fn,
+            )
+            name = self._speed_test_name_from_path(path, used_names)
+            self.rollout_speed_test_dataloaders.append((name, path, dataset, dataloader))
+
+        sizes = {name: len(dataset) for name, _, dataset, _ in self.rollout_speed_test_dataloaders}
+        print(f"Rollout speed test dataloaders: {sizes}")
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
@@ -334,7 +404,7 @@ class RayPPOTrainer:
                 self.processor,
                 max_samples=self.config.data.get("train_max_samples", -1),
             )
-        if val_dataset is None:
+        if val_dataset is None and not self.rollout_speed_test_only:
             val_dataset = create_rl_dataset(
                 self.config.data.val_files,
                 self.config.data,
@@ -362,26 +432,34 @@ class RayPPOTrainer:
             sampler=train_sampler,
         )
 
-        val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
-        if val_batch_size is None:
-            val_batch_size = len(self.val_dataset)
+        if self.rollout_speed_test_only:
+            self.val_dataloader = None
+            self._create_rollout_speed_test_dataloaders(create_rl_dataset, collate_fn, num_workers)
+        else:
+            val_batch_size = self.config.data.val_batch_size  # Prefer config value if set
+            if val_batch_size is None:
+                val_batch_size = len(self.val_dataset)
 
-        self.val_dataloader = StatefulDataLoader(
-            dataset=self.val_dataset,
-            batch_size=val_batch_size,
-            num_workers=num_workers,
-            shuffle=self.config.data.get("validation_shuffle", True),
-            drop_last=False,
-            collate_fn=collate_fn,
-        )
+            self.val_dataloader = StatefulDataLoader(
+                dataset=self.val_dataset,
+                batch_size=val_batch_size,
+                num_workers=num_workers,
+                shuffle=self.config.data.get("validation_shuffle", True),
+                drop_last=False,
+                collate_fn=collate_fn,
+            )
 
         assert len(self.train_dataloader) >= 1, "Train dataloader is empty!"
-        assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
+        if not self.rollout_speed_test_only:
+            assert len(self.val_dataloader) >= 1, "Validation dataloader is empty!"
 
-        print(
-            f"Size of train dataloader: {len(self.train_dataloader)}, Size of val dataloader: "
-            f"{len(self.val_dataloader)}"
-        )
+        if self.rollout_speed_test_only:
+            print(f"Size of train dataloader: {len(self.train_dataloader)}")
+        else:
+            print(
+                f"Size of train dataloader: {len(self.train_dataloader)}, Size of val dataloader: "
+                f"{len(self.val_dataloader)}"
+            )
 
         total_training_steps = len(self.train_dataloader) * self.config.trainer.total_epochs
 
@@ -390,14 +468,21 @@ class RayPPOTrainer:
 
         self.total_training_steps = total_training_steps
         print(f"Total training steps: {self.total_training_steps}")
+        update_accumulation_steps = max(int(self.config.trainer.get("update_accumulation_steps", 1)), 1)
+        total_update_steps = math.ceil(total_training_steps / update_accumulation_steps)
+        if update_accumulation_steps > 1:
+            print(
+                f"Actor update accumulation: {update_accumulation_steps} raw rollout steps per optimizer step; "
+                f"total optimizer steps: {total_update_steps}"
+            )
 
         try:
             OmegaConf.set_struct(self.config, True)
             with open_dict(self.config):
                 if OmegaConf.select(self.config, "actor_rollout_ref.actor.optim"):
-                    self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
+                    self.config.actor_rollout_ref.actor.optim.total_training_steps = total_update_steps
                 if OmegaConf.select(self.config, "critic.optim"):
-                    self.config.critic.optim.total_training_steps = total_training_steps
+                    self.config.critic.optim.total_training_steps = total_update_steps
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
@@ -633,6 +718,68 @@ class RayPPOTrainer:
             }
         data_sources = np.concatenate(data_source_lst, axis=0)
         return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+
+    def _validate_rollout_speed(self):
+        if not hasattr(self, "rollout_speed_test_dataloaders"):
+            raise RuntimeError("rollout_speed_test_dataloaders is not initialized.")
+
+        metric_dict: dict[str, float] = {}
+        for benchmark_name, _, _, dataloader in self.rollout_speed_test_dataloaders:
+            benchmark_timing_raw: dict[str, float] = {}
+            benchmark_outputs: list[DataProto] = []
+            sample_count = 0
+
+            for test_data in dataloader:
+                test_batch = DataProto.from_single_dict(test_data)
+                sample_count += len(test_batch.batch)
+
+                if "uid" not in test_batch.non_tensor_batch:
+                    test_batch.non_tensor_batch["uid"] = np.array(
+                        [str(uuid.uuid4()) for _ in range(len(test_batch.batch))], dtype=object
+                    )
+
+                test_batch = test_batch.repeat(
+                    repeat_times=self.config.actor_rollout_ref.rollout.val_kwargs.n, interleave=True
+                )
+                test_gen_batch = self._get_gen_batch(test_batch)
+                test_gen_batch.meta_info = {
+                    "eos_token_id": self.tokenizer.eos_token_id,
+                    "pad_token_id": self.tokenizer.pad_token_id,
+                    "recompute_log_prob": False,
+                    "do_sample": self.config.actor_rollout_ref.rollout.val_kwargs.do_sample,
+                    "validate": True,
+                    "global_steps": self.global_steps,
+                }
+
+                size_divisor = self.config.actor_rollout_ref.rollout.agent.num_workers
+                test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
+                with marked_timer("gen", benchmark_timing_raw, color="red"):
+                    test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
+
+                timing = test_output_gen_batch_padded.meta_info.pop("timing", None)
+                if isinstance(timing, dict):
+                    for key, value in timing.items():
+                        if key == "gen":
+                            continue
+                        if isinstance(value, (int, float)):
+                            benchmark_timing_raw[key] = benchmark_timing_raw.get(key, 0.0) + float(value)
+
+                benchmark_outputs.append(unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size))
+
+            merged_output = self._concat_rollout_non_tensor_outputs(benchmark_outputs)
+            rollout_metrics = compute_sglang_rollout_metrics(merged_output, benchmark_timing_raw)
+            metric_prefix = f"test_rollout/{benchmark_name}"
+            metric_dict[f"{metric_prefix}/num_samples"] = sample_count
+            for key, value in rollout_metrics.items():
+                metric_name = key[len("rollout/") :] if key.startswith("rollout/") else key
+                metric_dict[f"{metric_prefix}/{metric_name}"] = value
+
+        return metric_dict
+
+    def _run_validation(self):
+        if self.rollout_speed_test_only:
+            return self._validate_rollout_speed()
+        return self._validate()
 
     def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns):
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
@@ -1204,7 +1351,7 @@ class RayPPOTrainer:
         loss_config = self.distillation_config.distillation_loss
         return (not loss_config.use_policy_gradient) and (not loss_config.use_task_rewards)
 
-    def _update_actor(self, batch: DataProto) -> DataProto:
+    def _update_actor(self, batch: DataProto, effective_mini_batch_size: Optional[int] = None) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
         # TODO: Make "temperature" single source of truth from generation.
@@ -1223,6 +1370,8 @@ class RayPPOTrainer:
         )
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
+        if effective_mini_batch_size is not None:
+            ppo_mini_batch_size = effective_mini_batch_size
         ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs
         seed = self.config.actor_rollout_ref.actor.data_loader_seed
         shuffle = self.config.actor_rollout_ref.actor.shuffle
@@ -1273,6 +1422,55 @@ class RayPPOTrainer:
         critic_output = DataProto.from_single_dict(data={}, meta_info={"metrics": output})
         return critic_output
 
+    @staticmethod
+    def _add_timing(dst: dict[str, float], src: dict[str, float]) -> None:
+        for key, value in src.items():
+            if isinstance(value, (int, float)):
+                dst[key] = dst.get(key, 0.0) + float(value)
+
+    @staticmethod
+    def _flatten_update_results(value):
+        if value is None:
+            return
+        if isinstance(value, dict):
+            yield value
+            return
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                yield from RayPPOTrainer._flatten_update_results(item)
+
+    @classmethod
+    def _extract_weight_sync_metrics(cls, update_result) -> dict[str, Any]:
+        stats = [
+            item
+            for item in cls._flatten_update_results(update_result)
+            if "opd/weight_sync/draft_tensor_count" in item
+        ]
+        if not stats:
+            return {}
+
+        first = stats[0]
+        for item in stats[1:]:
+            for key in (
+                "opd/weight_sync/draft_tensor_count",
+                "opd/weight_sync/draft_param_count",
+                "opd/weight_sync/draft_first_tensor_name",
+                "opd/weight_sync/draft_last_tensor_name",
+            ):
+                if item.get(key) != first.get(key):
+                    print(
+                        "Warning: inconsistent DFLASH draft weight sync stats across workers; "
+                        f"using first worker stats for logging. key={key}"
+                    )
+                    return first
+        return first
+
+    @staticmethod
+    def _split_string_metrics(metrics: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+        string_metrics = {key: value for key, value in metrics.items() if isinstance(value, str)}
+        numeric_metrics = {key: value for key, value in metrics.items() if not isinstance(value, str)}
+        return numeric_metrics, string_metrics
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1300,9 +1498,8 @@ class RayPPOTrainer:
         current_epoch = self.global_steps // len(self.train_dataloader)
 
         # perform validation before training
-        # currently, we only support validation using the reward_function.
         if self.config.trainer.get("val_before_train", True):
-            val_metrics = self._validate()
+            val_metrics = self._run_validation()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
@@ -1329,12 +1526,22 @@ class RayPPOTrainer:
         )
         next_step_profile = False
 
+        update_accumulation_steps = max(int(self.config.trainer.get("update_accumulation_steps", 1)), 1)
+        update_step = self.global_steps // update_accumulation_steps
+        pending_batches: list[DataProto] = []
+        pending_gen_outputs: list[DataProto] = []
+        pending_timing_raw: dict[str, float] = {}
+
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
                 metrics = {}
                 timing_raw = {}
+                completed_batch = None
+                completed_gen_output = None
+                completed_raw_steps = 0
+                reward_extra_infos_dict = {}
 
                 with marked_timer("start_profile", timing_raw):
                     self._start_profiling(
@@ -1363,18 +1570,16 @@ class RayPPOTrainer:
 
                 is_last_step = self.global_steps >= self.total_training_steps
                 with marked_timer("step", timing_raw):
-                    # generate a batch
+                    # generate one raw rollout batch
                     with marked_timer("gen", timing_raw, color="red"):
                         if curr_step_profile:
                             self.async_rollout_manager.start_profile()
                         gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch_output)
-                        self.checkpoint_manager.sleep_replicas()
                         if curr_step_profile:
                             self.async_rollout_manager.stop_profile()
 
                         timing_raw.update(gen_batch_output.meta_info["timing"])
                         gen_batch_output.meta_info.pop("timing", None)
-                    metrics.update(compute_sglang_rollout_metrics(gen_batch_output, timing_raw))
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with marked_timer("gen_max", timing_raw, color="purple"):
@@ -1383,7 +1588,6 @@ class RayPPOTrainer:
                             if curr_step_profile:
                                 self.async_rollout_manager.start_profile()
                             gen_baseline_output = self.async_rollout_manager.generate_sequences(gen_baseline_batch)
-                            self.checkpoint_manager.sleep_replicas()
                             if curr_step_profile:
                                 self.async_rollout_manager.stop_profile()
                             batch = batch.union(gen_baseline_output)
@@ -1410,209 +1614,241 @@ class RayPPOTrainer:
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
-                    # Balance the number of valid tokens across DP ranks.
-                    # NOTE: This usually changes the order of data in the `batch`,
-                    # which won't affect the advantage calculation (since it's based on uid),
-                    # but might affect the loss calculation (due to the change of mini-batching).
-                    if self.config.trainer.balance_batch:
-                        self._balance_batch(batch, metrics=metrics)
 
-                    # compute global_valid tokens
-                    batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
-                    # get images_seqlens
-                    images_seqlens_all = []
-                    for multi_modal_input in batch.non_tensor_batch["multi_modal_inputs"]:
-                        if "image_grid_thw" not in multi_modal_input.keys():
-                            continue
-                        images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
-                    batch.meta_info["images_seqlens"] = images_seqlens_all
-                    with marked_timer("reward", timing_raw, color="yellow"):
-                        # compute reward model score
-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
-                            batch_reward = self._compute_reward_colocate(batch)
-                            batch = batch.union(batch_reward)
+                    # global_steps is only needed by rollout tracing. Accumulated batches must have
+                    # consistent non-metric meta_info for DataProto.concat.
+                    batch.meta_info.pop("global_steps", None)
+                    gen_batch_output.meta_info.pop("global_steps", None)
+                    pending_batches.append(batch)
+                    pending_gen_outputs.append(gen_batch_output)
+                    should_update = len(pending_batches) >= update_accumulation_steps or is_last_step
 
-                        # extract reward_tensor and reward_extra_infos_dict for training
-                        reward_tensor, reward_extra_infos_dict = extract_reward(batch)
-
-                    # Operating Mode Selection:
-                    # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
-                    # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
-                    #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
-                    rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-                    bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-                    direct_distillation_only = self._is_direct_distillation_only()
-                    if direct_distillation_only:
-                        pass
-                    elif bypass_recomputing_logprobs:  # Use `rollout_log_probs`
-                        from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
-
-                        apply_bypass_mode(
-                            batch=batch,
-                            rollout_corr_config=rollout_corr_config,
-                            policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
+                    if should_update:
+                        # Only sleep rollout replicas when we are about to enter the trainer update/sync phase.
+                        # Sleeping after every raw rollout would leave SGLang asleep during accumulation-only steps.
+                        self.checkpoint_manager.sleep_replicas()
+                        batch = pending_batches[0] if len(pending_batches) == 1 else DataProto.concat(pending_batches)
+                        completed_gen_output = (
+                            pending_gen_outputs[0]
+                            if len(pending_gen_outputs) == 1
+                            else DataProto.concat(pending_gen_outputs)
                         )
-                    else:  # Recompute old_log_probs
-                        with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
-                            entropys = old_log_prob.batch["entropys"]
-                            response_masks = batch.batch["response_mask"]
-                            actor_config = self.config.actor_rollout_ref.actor
-                            entropy_agg = agg_loss(
-                                loss_mat=entropys,
-                                loss_mask=response_masks,
-                                loss_agg_mode=actor_config.loss_agg_mode,
-                                loss_scale_factor=actor_config.loss_scale_factor,
-                            )
-                            old_log_prob_metrics = {
-                                "actor/entropy": entropy_agg.detach().item(),
-                                "perf/mfu/actor_infer": old_log_prob_mfu,
-                            }
-                            metrics.update(old_log_prob_metrics)
-                            old_log_prob.batch.pop("entropys")
-                            if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
-                                raise ValueError(
-                                    "Detected conflicting router replay configuration: "
-                                    "router_replay.mode='R2' and enable_rollout_routing_replay=True "
-                                    "cannot be enabled simultaneously. "
-                                    "The enable_rollout_routing_replay option is only used in R3 mode; "
-                                    "it should not be set when using R2 mode."
-                                )
-                            batch = batch.union(old_log_prob)
-                            if "rollout_log_probs" in batch.batch.keys():
-                                # TODO: we may want to add diff of probs too.
-                                from verl.utils.debug.metrics import calculate_debug_metrics
+                        completed_raw_steps = len(pending_batches)
 
-                                metrics.update(calculate_debug_metrics(batch))
+                        # Balance the number of valid tokens across DP ranks.
+                        # NOTE: This usually changes the order of data in the `batch`,
+                        # which won't affect the advantage calculation (since it's based on uid),
+                        # but might affect the loss calculation (due to the change of mini-batching).
+                        if self.config.trainer.balance_batch:
+                            self._balance_batch(batch, metrics=metrics)
 
-                    if not direct_distillation_only:
-                        assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
+                        # compute global_valid tokens
+                        batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
+                        # get images_seqlens
+                        images_seqlens_all = []
+                        for multi_modal_input in batch.non_tensor_batch.get("multi_modal_inputs", []):
+                            if "image_grid_thw" not in multi_modal_input.keys():
+                                continue
+                            images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
+                        batch.meta_info["images_seqlens"] = images_seqlens_all
+                        with marked_timer("reward", timing_raw, color="yellow"):
+                            # compute reward model score
+                            if self.use_rm and "rm_scores" not in batch.batch.keys():
+                                batch_reward = self._compute_reward_colocate(batch)
+                                batch = batch.union(batch_reward)
 
-                    if self.use_reference_policy:
-                        # compute reference log_prob
-                        with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
-                            ref_log_prob = self._compute_ref_log_prob(batch)
-                            batch = batch.union(ref_log_prob)
+                            # extract reward_tensor and reward_extra_infos_dict for training
+                            reward_tensor, reward_extra_infos_dict = extract_reward(batch)
 
-                    # compute values
-                    if self.use_critic:
-                        with marked_timer("values", timing_raw, color="cyan"):
-                            values = self._compute_values(batch)
-                            batch = batch.union(values)
-
-                    with marked_timer("adv", timing_raw, color="brown"):
-                        # we combine with rule-based rm
-                        reward_extra_infos_dict: dict[str, list]
-                        batch.batch["token_level_scores"] = reward_tensor
-
-                        if reward_extra_infos_dict:
-                            batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
-
+                        # Operating Mode Selection:
+                        # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
+                        # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
+                        #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+                        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+                        bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get(
+                            "bypass_mode", False
+                        )
+                        direct_distillation_only = self._is_direct_distillation_only()
                         if direct_distillation_only:
-                            zero_token_values = torch.zeros_like(batch.batch["response_mask"], dtype=torch.float32)
-                            batch.batch["token_level_rewards"] = zero_token_values
-                            batch.batch["advantages"] = zero_token_values.clone()
-                            batch.batch["returns"] = zero_token_values.clone()
-                        # compute rewards. apply_kl_penalty if available
-                        elif self.config.algorithm.use_kl_in_reward:
-                            batch, kl_metrics = apply_kl_penalty(
-                                batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
+                            pass
+                        elif bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+                            from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
+
+                            apply_bypass_mode(
+                                batch=batch,
+                                rollout_corr_config=rollout_corr_config,
+                                policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
                             )
-                            metrics.update(kl_metrics)
-                        else:
-                            batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
+                        else:  # Recompute old_log_probs
+                            with marked_timer("old_log_prob", timing_raw, color="blue"):
+                                old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                                entropys = old_log_prob.batch["entropys"]
+                                response_masks = batch.batch["response_mask"]
+                                actor_config = self.config.actor_rollout_ref.actor
+                                entropy_agg = agg_loss(
+                                    loss_mat=entropys,
+                                    loss_mask=response_masks,
+                                    loss_agg_mode=actor_config.loss_agg_mode,
+                                    loss_scale_factor=actor_config.loss_scale_factor,
+                                )
+                                old_log_prob_metrics = {
+                                    "actor/entropy": entropy_agg.detach().item(),
+                                    "perf/mfu/actor_infer": old_log_prob_mfu,
+                                }
+                                metrics.update(old_log_prob_metrics)
+                                old_log_prob.batch.pop("entropys")
+                                if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
+                                    raise ValueError(
+                                        "Detected conflicting router replay configuration: "
+                                        "router_replay.mode='R2' and enable_rollout_routing_replay=True "
+                                        "cannot be enabled simultaneously. "
+                                        "The enable_rollout_routing_replay option is only used in R3 mode; "
+                                        "it should not be set when using R2 mode."
+                                    )
+                                batch = batch.union(old_log_prob)
+                                if "rollout_log_probs" in batch.batch.keys():
+                                    # TODO: we may want to add diff of probs too.
+                                    from verl.utils.debug.metrics import calculate_debug_metrics
 
-                        # Compute rollout correction: IS weights, rejection sampling, and metrics
-                        # Only runs in decoupled mode (computes once per batch using stable π_old)
-                        # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
-                        if (
-                            rollout_corr_config is not None
-                            and "rollout_log_probs" in batch.batch
-                            and not bypass_recomputing_logprobs  # Only in decoupled mode
-                            and not direct_distillation_only
-                        ):
-                            from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
-
-                            # Compute IS weights, apply rejection sampling, compute metrics
-                            batch, is_metrics = compute_rollout_correction_and_add_to_batch(batch, rollout_corr_config)
-                            # IS and off-policy metrics already have rollout_corr/ prefix
-                            metrics.update(is_metrics)
+                                    metrics.update(calculate_debug_metrics(batch))
 
                         if not direct_distillation_only:
-                            # compute advantages, executed on the driver process
-                            norm_adv_by_std_in_grpo = self.config.algorithm.get(
-                                "norm_adv_by_std_in_grpo", True
-                            )  # GRPO adv normalization factor
+                            assert "old_log_probs" in batch.batch, f'"old_log_prob" not in {batch.batch.keys()=}'
 
-                            batch = compute_advantage(
-                                batch,
-                                adv_estimator=self.config.algorithm.adv_estimator,
-                                gamma=self.config.algorithm.gamma,
-                                lam=self.config.algorithm.lam,
-                                num_repeat=self.config.actor_rollout_ref.rollout.n,
-                                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                                config=self.config.algorithm,
+                        if self.use_reference_policy:
+                            # compute reference log_prob
+                            with marked_timer(str(Role.RefPolicy), timing_raw, color="olive"):
+                                ref_log_prob = self._compute_ref_log_prob(batch)
+                                batch = batch.union(ref_log_prob)
+
+                        # compute values
+                        if self.use_critic:
+                            with marked_timer("values", timing_raw, color="cyan"):
+                                values = self._compute_values(batch)
+                                batch = batch.union(values)
+
+                        with marked_timer("adv", timing_raw, color="brown"):
+                            # we combine with rule-based rm
+                            batch.batch["token_level_scores"] = reward_tensor
+
+                            if reward_extra_infos_dict:
+                                batch.non_tensor_batch.update(
+                                    {k: np.array(v) for k, v in reward_extra_infos_dict.items()}
+                                )
+
+                            if direct_distillation_only:
+                                zero_token_values = torch.zeros_like(batch.batch["response_mask"], dtype=torch.float32)
+                                batch.batch["token_level_rewards"] = zero_token_values
+                                batch.batch["advantages"] = zero_token_values.clone()
+                                batch.batch["returns"] = zero_token_values.clone()
+                            # compute rewards. apply_kl_penalty if available
+                            elif self.config.algorithm.use_kl_in_reward:
+                                batch, kl_metrics = apply_kl_penalty(
+                                    batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
+                                )
+                                metrics.update(kl_metrics)
+                            else:
+                                batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
+
+                            # Compute rollout correction: IS weights, rejection sampling, and metrics
+                            # Only runs in decoupled mode (computes once per batch using stable π_old)
+                            # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
+                            if (
+                                rollout_corr_config is not None
+                                and "rollout_log_probs" in batch.batch
+                                and not bypass_recomputing_logprobs  # Only in decoupled mode
+                                and not direct_distillation_only
+                            ):
+                                from verl.trainer.ppo.rollout_corr_helper import (
+                                    compute_rollout_correction_and_add_to_batch,
+                                )
+
+                                # Compute IS weights, apply rejection sampling, compute metrics
+                                batch, is_metrics = compute_rollout_correction_and_add_to_batch(
+                                    batch, rollout_corr_config
+                                )
+                                # IS and off-policy metrics already have rollout_corr/ prefix
+                                metrics.update(is_metrics)
+
+                            if not direct_distillation_only:
+                                # compute advantages, executed on the driver process
+                                norm_adv_by_std_in_grpo = self.config.algorithm.get(
+                                    "norm_adv_by_std_in_grpo", True
+                                )  # GRPO adv normalization factor
+
+                                batch = compute_advantage(
+                                    batch,
+                                    adv_estimator=self.config.algorithm.adv_estimator,
+                                    gamma=self.config.algorithm.gamma,
+                                    lam=self.config.algorithm.lam,
+                                    num_repeat=self.config.actor_rollout_ref.rollout.n,
+                                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                                    config=self.config.algorithm,
+                                )
+
+                        # update critic
+                        if self.use_critic:
+                            with marked_timer("update_critic", timing_raw, color="pink"):
+                                critic_output = self._update_critic(batch)
+                            critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
+                            metrics.update(critic_output_metrics)
+
+                        # implement critic warmup
+                        if self.config.trainer.critic_warmup > self.global_steps:
+                            # Still in critic warmup, only update weights to wake up rollout replicas.
+                            weight_sync_result = self.checkpoint_manager.update_weights(self.global_steps)
+                            metrics.update(self._extract_weight_sync_metrics(weight_sync_result))
+                        else:
+                            # update actor once for the whole accumulated rollout batch
+                            with marked_timer("update_actor", timing_raw, color="red"):
+                                actor_output = self._update_actor(batch, effective_mini_batch_size=len(batch))
+
+                            # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
+                            esi_close_to_expiration = should_save_ckpt_esi(
+                                max_steps_duration=self.max_steps_duration,
+                                redundant_time=self.config.trainer.esi_redundant_time,
                             )
+                            # Check if the conditions for saving a checkpoint are met.
+                            # The conditions include a mandatory condition (1) and
+                            # one of the following optional conditions (2/3/4):
+                            # 1. The save frequency is set to a positive value.
+                            # 2. It's the last training step.
+                            # 3. The current raw step number is a multiple of the save frequency.
+                            # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
+                            if self.config.trainer.save_freq > 0 and (
+                                is_last_step
+                                or self.global_steps % self.config.trainer.save_freq == 0
+                                or esi_close_to_expiration
+                            ):
+                                if esi_close_to_expiration:
+                                    print("Force saving checkpoint: ESI instance expiration approaching.")
+                                with marked_timer("save_checkpoint", timing_raw, color="green"):
+                                    self._save_checkpoint()
 
-                    # update critic
-                    if self.use_critic:
-                        with marked_timer("update_critic", timing_raw, color="pink"):
-                            critic_output = self._update_critic(batch)
-                        critic_output_metrics = reduce_metrics(critic_output.meta_info["metrics"])
-                        metrics.update(critic_output_metrics)
+                            # update weights from trainer to rollout once per accumulated update
+                            with marked_timer("update_weights", timing_raw, color="red"):
+                                weight_sync_result = self.checkpoint_manager.update_weights(self.global_steps)
+                            metrics.update(self._extract_weight_sync_metrics(weight_sync_result))
 
-                    # implement critic warmup
-                    if self.config.trainer.critic_warmup > self.global_steps:
-                        # Still in critic warmup, only update weights to wake up rollout replicas.
-                        self.checkpoint_manager.update_weights(self.global_steps)
-                    else:
-                        # update actor
-                        with marked_timer("update_actor", timing_raw, color="red"):
-                            actor_output = self._update_actor(batch)
+                            actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+                            metrics.update(actor_output_metrics)
 
-                        # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
-                        esi_close_to_expiration = should_save_ckpt_esi(
-                            max_steps_duration=self.max_steps_duration,
-                            redundant_time=self.config.trainer.esi_redundant_time,
-                        )
-                        # Check if the conditions for saving a checkpoint are met.
-                        # The conditions include a mandatory condition (1) and
-                        # one of the following optional conditions (2/3/4):
-                        # 1. The save frequency is set to a positive value.
-                        # 2. It's the last training step.
-                        # 3. The current step number is a multiple of the save frequency.
-                        # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
-                        if self.config.trainer.save_freq > 0 and (
-                            is_last_step
-                            or self.global_steps % self.config.trainer.save_freq == 0
-                            or esi_close_to_expiration
+                        # Log rollout generations if enabled
+                        rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
+                        if rollout_data_dir:
+                            self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
+
+                        # validate
+                        if self.config.trainer.test_freq > 0 and (
+                            is_last_step or self.global_steps % self.config.trainer.test_freq == 0
                         ):
-                            if esi_close_to_expiration:
-                                print("Force saving checkpoint: ESI instance expiration approaching.")
-                            with marked_timer("save_checkpoint", timing_raw, color="green"):
-                                self._save_checkpoint()
+                            with marked_timer("testing", timing_raw, color="green"):
+                                val_metrics: dict = self._run_validation()
+                                if is_last_step:
+                                    last_val_metrics = val_metrics
+                            metrics.update(val_metrics)
 
-                        # update weights from trainer to rollout
-                        with marked_timer("update_weights", timing_raw, color="red"):
-                            self.checkpoint_manager.update_weights(self.global_steps)
-
-                        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                        metrics.update(actor_output_metrics)
-
-                    # Log rollout generations if enabled
-                    rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-                    if rollout_data_dir:
-                        self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
-
-                # validate
-                if self.config.trainer.test_freq > 0 and (
-                    is_last_step or self.global_steps % self.config.trainer.test_freq == 0
-                ):
-                    with marked_timer("testing", timing_raw, color="green"):
-                        val_metrics: dict = self._validate()
-                        if is_last_step:
-                            last_val_metrics = val_metrics
-                    metrics.update(val_metrics)
+                        completed_batch = batch
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (
@@ -1630,52 +1866,74 @@ class RayPPOTrainer:
 
                 steps_duration = timing_raw["step"]
                 self.max_steps_duration = max(self.max_steps_duration, steps_duration)
-
-                # training metrics
-                metrics.update(
-                    {
-                        "training/global_step": self.global_steps,
-                        "training/epoch": epoch,
-                    }
-                )
-                # collect metrics
-                metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
-                # GDPO per-component reward metrics
-                gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
-                if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):
-                    for key in gdpo_reward_keys:
-                        if key in batch.non_tensor_batch:
-                            vals = np.asarray(batch.non_tensor_batch[key], dtype=np.float32)
-                            metrics[f"gdpo/{key}/mean"] = float(np.mean(vals))
-                            metrics[f"gdpo/{key}/std"] = float(np.std(vals))
-                            metrics[f"gdpo/{key}/max"] = float(np.max(vals))
-                            metrics[f"gdpo/{key}/min"] = float(np.min(vals))
-                metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
-                # TODO: implement actual tflpo and theoretical tflpo
-                n_gpus = self.resource_pool_manager.get_n_gpus()
-                metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
-                # compute variance proxy metrics
-                gradient_norm = metrics.get("actor/grad_norm", None)
-                metrics.update(compute_variance_proxy_metrics(batch=batch, gradient_norm=gradient_norm))
-                # Note: mismatch metrics (KL, PPL, etc.) are collected at line 1179 after advantage computation
-
-                # this is experimental and may be changed/removed in the future in favor of a general-purpose one
-                if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
-                    self.train_dataloader.sampler.update(batch=batch)
-
-                # TODO: make a canonical logger that supports various backend
-                logger.log(data=metrics, step=self.global_steps)
+                self._add_timing(pending_timing_raw, timing_raw)
 
                 progress_bar.update(1)
-                self.global_steps += 1
 
-                if (
-                    hasattr(self.config.actor_rollout_ref.actor, "profiler")
-                    and self.config.actor_rollout_ref.actor.profiler.tool == "torch_memory"
-                ):
-                    self.actor_rollout_wg.dump_memory_snapshot(
-                        tag=f"post_update_step{self.global_steps}", sub_dir=f"step{self.global_steps}"
+                if completed_batch is not None:
+                    update_step += 1
+                    metrics.update(compute_sglang_rollout_metrics(completed_gen_output, pending_timing_raw))
+                    # training metrics
+                    metrics.update(
+                        {
+                            "training/global_step": self.global_steps,
+                            "training/update_step": update_step,
+                            "training/epoch": epoch,
+                            "training/accumulated_raw_steps": completed_raw_steps,
+                        }
                     )
+                    # collect metrics
+                    metrics.update(compute_data_metrics(batch=completed_batch, use_critic=self.use_critic))
+                    # GDPO per-component reward metrics
+                    gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
+                    if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):
+                        for key in gdpo_reward_keys:
+                            if key in completed_batch.non_tensor_batch:
+                                vals = np.asarray(completed_batch.non_tensor_batch[key], dtype=np.float32)
+                                metrics[f"gdpo/{key}/mean"] = float(np.mean(vals))
+                                metrics[f"gdpo/{key}/std"] = float(np.std(vals))
+                                metrics[f"gdpo/{key}/max"] = float(np.max(vals))
+                                metrics[f"gdpo/{key}/min"] = float(np.min(vals))
+                    metrics.update(compute_timing_metrics(batch=completed_batch, timing_raw=pending_timing_raw))
+                    # TODO: implement actual tflpo and theoretical tflpo
+                    n_gpus = self.resource_pool_manager.get_n_gpus()
+                    metrics.update(
+                        compute_throughout_metrics(batch=completed_batch, timing_raw=pending_timing_raw, n_gpus=n_gpus)
+                    )
+                    # compute variance proxy metrics
+                    gradient_norm = metrics.get("actor/grad_norm", None)
+                    metrics.update(compute_variance_proxy_metrics(batch=completed_batch, gradient_norm=gradient_norm))
+                    # Note: mismatch metrics (KL, PPL, etc.) are collected at line 1179 after advantage computation
+
+                    # this is experimental and may be changed/removed in the future in favor of a general-purpose one
+                    if isinstance(self.train_dataloader.sampler, AbstractCurriculumSampler):
+                        self.train_dataloader.sampler.update(batch=completed_batch)
+
+                    # TODO: make a canonical logger that supports various backend.
+                    # TensorBoard/MLflow scalar loggers cannot accept strings, so keep tensor-name
+                    # diagnostics on text-capable backends.
+                    numeric_metrics, string_metrics = self._split_string_metrics(metrics)
+                    logger.log(data=numeric_metrics, step=self.global_steps)
+                    if string_metrics:
+                        logger.log(
+                            data=string_metrics,
+                            step=self.global_steps,
+                            backend=["wandb", "vemlp_wandb", "file"],
+                        )
+
+                    pending_batches = []
+                    pending_gen_outputs = []
+                    pending_timing_raw = {}
+
+                    if (
+                        hasattr(self.config.actor_rollout_ref.actor, "profiler")
+                        and self.config.actor_rollout_ref.actor.profiler.tool == "torch_memory"
+                    ):
+                        self.actor_rollout_wg.dump_memory_snapshot(
+                            tag=f"post_update_step{self.global_steps + 1}", sub_dir=f"step{self.global_steps + 1}"
+                        )
+
+                self.global_steps += 1
 
                 if is_last_step:
                     if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):

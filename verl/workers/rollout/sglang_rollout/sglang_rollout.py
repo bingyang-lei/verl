@@ -353,8 +353,17 @@ class ServerAdapter(BaseRollout):
                 weights = weights
 
             updated_tensor_count = 0
+            updated_param_count = 0
+            first_tensor_name = None
+            last_tensor_name = None
             async for params_batch in get_named_tensor_buckets(weights, update_weights_bucket_bytes):
                 updated_tensor_count += len(params_batch)
+                if dflash_draft_only:
+                    for name, tensor in params_batch:
+                        if first_tensor_name is None:
+                            first_tensor_name = name
+                        last_tensor_name = name
+                        updated_param_count += int(tensor.numel())
                 if dflash_draft_only:
                     await _update_weights_with_optional_draft_flag(
                         engine=self._engine,
@@ -381,6 +390,25 @@ class ServerAdapter(BaseRollout):
             await self._engine.flush_cache()
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
+
+        if dflash_draft_only:
+            sync_stats = {
+                "opd/weight_sync/draft_tensor_count": float(updated_tensor_count),
+                "opd/weight_sync/draft_param_count": float(updated_param_count),
+                "opd/weight_sync/global_step": float(global_steps) if global_steps is not None else -1.0,
+                "opd/weight_sync/draft_first_tensor_name": first_tensor_name or "",
+                "opd/weight_sync/draft_last_tensor_name": last_tensor_name or "",
+            }
+            if self.device_mesh["infer_tp"].get_local_rank() == 0:
+                logger.warning(
+                    "DFLASH draft weight sync step=%s tensor_count=%s param_count=%s first=%s last=%s",
+                    global_steps,
+                    updated_tensor_count,
+                    updated_param_count,
+                    first_tensor_name,
+                    last_tensor_name,
+                )
+            return sync_stats
 
     def wrap_lora_params(self, peft_config: LoraConfig, weights: Generator[tuple[str, torch.Tensor]]):
         # peft config

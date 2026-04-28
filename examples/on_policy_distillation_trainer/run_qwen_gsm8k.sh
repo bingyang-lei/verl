@@ -30,11 +30,16 @@ DRAFT_MODEL_PATH="/mnt/shared-storage-user/leihaodi/imo/SpecForge/outputs/qwen3-
 
 # /mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl 
 # /mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl
-TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_math4w_code4w_user_prompt.jsonl"
+TRAIN_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/8w_plus_test_user_prompt.jsonl"
 TRAIN_JSONL_FILENAME="$(basename "$TRAIN_JSONL")"
 TRAIN_JSONL_NAME="${TRAIN_JSONL_FILENAME%.jsonl}"
 
-TEST_JSONL="/mnt/shared-storage-user/leihaodi/opd/data/merged_test_benchmarks_user_prompt.jsonl" # 实际上，不使用valid功能
+TEST_JSONLS=(
+    "/mnt/shared-storage-user/leihaodi/opd/data/aime24_user_prompt.jsonl"
+    "/mnt/shared-storage-user/leihaodi/opd/data/gsm8k_128_user_prompt.jsonl"
+    "/mnt/shared-storage-user/leihaodi/opd/data/math500_128_user_prompt.jsonl"
+    "/mnt/shared-storage-user/leihaodi/opd/data/mbpp_128_user_prompt.jsonl"
+)
 
 STUDENT_MODEL="Qwen3-4B-dflash"
 TEACHER_MODEL="Qwen3-4B"
@@ -61,7 +66,13 @@ MAX_PROMPT=512
 MAX_RESPONSE_LENGTH=4096
 MAX_NUM_TOKENS=$(( MAX_PROMPT + MAX_RESPONSE_LENGTH + 1 ))
 TRAIN_PROMPT_BSZ=24
-save_freq=100
+UPDATE_ACCUMULATION_STEPS=10
+save_freq=300
+TEST_FREQ=${TEST_FREQ:-20}
+VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-True}
+if (( TEST_FREQ > 0 && TEST_FREQ % UPDATE_ACCUMULATION_STEPS != 0 )); then
+    echo "TEST_FREQ=${TEST_FREQ} is not divisible by UPDATE_ACCUMULATION_STEPS=${UPDATE_ACCUMULATION_STEPS}; speed tests only run on update boundaries." >&2
+fi
 
 STUDENT_MICRO_BATCH_SIZE_PER_GPU=2
 STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT + MAX_RESPONSE_LENGTH) ))
@@ -78,7 +89,7 @@ inference_max_num_seqs=256
 rollout_max_num_seqs=256
 SP=1
 
-EXP_NAME="fsdp/student-teacher/loss-${DISTILLATION_LOSS_MODE}/train-${TRAIN_JSONL_NAME}"
+EXP_NAME="fsdp/student-teacher/loss-${DISTILLATION_LOSS_MODE}/train-${TRAIN_JSONL_NAME}-update-accumulation-steps"
 CKPT_DIR="checkpoints/${WANDB_PROJECT}/${EXP_NAME}"
 
 ENFORCE_EAGER=False # true for faster debugging
@@ -92,7 +103,7 @@ export WANDB_NAME="$EXP_NAME"
 ############################ Paths ############################
 
 TRAIN_FILES="['$TRAIN_JSONL']"
-TEST_FILES="['$TEST_JSONL']"
+TEST_FILES="['${TEST_JSONLS[0]}','${TEST_JSONLS[1]}','${TEST_JSONLS[2]}','${TEST_JSONLS[3]}']"
 
 ############################ Parameter Groups ############################
 
@@ -204,10 +215,12 @@ TRAINER=(
     trainer.default_local_dir="$CKPT_DIR"
     trainer.n_gpus_per_node=$STUDENT_WORLD_SIZE
     trainer.nnodes=1
+    trainer.update_accumulation_steps=$UPDATE_ACCUMULATION_STEPS
     trainer.save_freq=$save_freq
-    trainer.test_freq=-1
+    trainer.test_freq=$TEST_FREQ
+    trainer.rollout_speed_test_only=True
     trainer.total_epochs=1
-    trainer.val_before_train=False
+    trainer.val_before_train=$VAL_BEFORE_TRAIN
     trainer.resume_mode=disable
     trainer.log_val_generations=10
 )

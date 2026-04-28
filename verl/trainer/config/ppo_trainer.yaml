@@ -139,6 +139,9 @@ trainer:
   # Directory for logging validation data; no dump if null
   validation_data_dir: null
 
+  # Whether validation should only measure rollout speed metrics without reward scoring
+  rollout_speed_test_only: False
+
   # Number of nodes used in the training
   nnodes: 1
 
@@ -147,6 +150,9 @@ trainer:
 
   # Save frequency (by iteration) for model checkpoints
   save_freq: -1
+
+  # Number of raw rollout batches to accumulate before one actor update and rollout weight sync
+  update_accumulation_steps: 1
 
   # ESI refers to the elastic server instance used during training, similar to the training plan. For example,
   # if you purchase 10 hours of computing power, the ESI will automatically shut down after 10 hours of training.

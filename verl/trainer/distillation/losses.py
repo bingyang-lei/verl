@@ -20,6 +20,7 @@ from tensordict import TensorDict
 
 from verl.base_config import BaseConfig
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.utils import tensordict_utils as tu
 from verl.utils.metric import AggregationType, Metric
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
 from verl.workers.utils.losses import ppo_loss
@@ -34,6 +35,8 @@ DistillationLossFn = Callable[
     ],
     tuple[torch.Tensor, dict[str, Any]],
 ]
+
+_AGG_LOSS_GLOBAL_BATCH_INFO_KEYS = {"dp_size", "batch_num_tokens", "global_batch_size", "loss_scale_factor"}
 
 
 def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
@@ -180,44 +183,11 @@ def compute_opd_distillation_metrics(
         "opd_sample_count": "distillation/opd_sample_count",
         "opd_target_token_count": "distillation/opd_target_token_count",
         "opd_rejected_draft_token_count": "distillation/opd_rejected_draft_token_count",
-        "opd_actual_block_count": "distillation/opd_actual_block_count",
-        "opd_padded_block_count": "distillation/opd_padded_block_count",
-        "opd_draft_q_token_count": "distillation/opd_draft_q_token_count",
-        "opd_response_lm_token_count": "distillation/opd_response_lm_token_count",
-        "opd_rejected_lm_token_count": "distillation/opd_rejected_lm_token_count",
-        "opd_selected_lm_token_count": "distillation/opd_selected_lm_token_count",
-        "opd_profile_teacher_forward_ms": "distillation/opd_profile_teacher_forward_ms",
-        "opd_profile_draft_forward_ms": "distillation/opd_profile_draft_forward_ms",
-        "opd_profile_lm_head_ms": "distillation/opd_profile_lm_head_ms",
-        "opd_profile_total_forward_ms": "distillation/opd_profile_total_forward_ms",
     }
     for source_key, metric_key in sum_metric_keys.items():
         value = model_output.get(source_key)
         if value is not None:
             metrics[metric_key] = Metric(AggregationType.SUM, value)
-    max_metric_keys = {
-        "opd_max_blocks_per_sample": "distillation/opd_max_blocks_per_sample",
-    }
-    for source_key, metric_key in max_metric_keys.items():
-        value = model_output.get(source_key)
-        if value is not None:
-            metrics[metric_key] = Metric(AggregationType.MAX, value)
-    mean_metric_keys = {
-        "opd_lm_head_chunk_size": "distillation/opd_lm_head_chunk_size",
-        "opd_response_anchor_stride": "distillation/opd_response_anchor_stride",
-        "opd_rejected_draft_max_tokens_per_sample": "distillation/opd_rejected_draft_max_tokens_per_sample",
-        "opd_attention_impl_id": "distillation/opd_attention_impl_id",
-    }
-    for source_key, metric_key in mean_metric_keys.items():
-        value = model_output.get(source_key)
-        if value is not None:
-            metrics[metric_key] = Metric(AggregationType.MEAN, value)
-    selected_lm_token_count = model_output.get("opd_selected_lm_token_count")
-    draft_q_token_count = model_output.get("opd_draft_q_token_count")
-    if selected_lm_token_count is not None and draft_q_token_count is not None and draft_q_token_count.item() > 0:
-        metrics["distillation/opd_lm_head_selected_ratio"] = Metric(
-            AggregationType.MEAN, selected_lm_token_count.to(torch.float32) / draft_q_token_count.to(torch.float32)
-        )
     return metrics
 
 
@@ -344,6 +314,17 @@ def distillation_ppo_loss(
 
     # Called as final policy loss
     distillation_loss_config = distillation_config.distillation_loss
+    config.global_batch_info["dp_size"] = tu.get_non_tensor_data(data=data, key="dp_size", default=1)
+    config.global_batch_info["batch_num_tokens"] = tu.get_non_tensor_data(
+        data=data, key="batch_num_tokens", default=None
+    )
+    config.global_batch_info["global_batch_size"] = tu.get_non_tensor_data(
+        data=data, key="global_batch_size", default=None
+    )
+    config.global_batch_info["loss_scale_factor"] = getattr(config, "loss_scale_factor", None)
+    config.global_batch_info["opd_rejected_draft_batch_num_tokens"] = tu.get_non_tensor_data(
+        data=data, key="opd_rejected_draft_batch_num_tokens", default=None
+    )
     distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data)
     if not distillation_loss_config.use_task_rewards:
         distill_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
@@ -360,6 +341,18 @@ def distillation_ppo_loss(
     policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
 
     return policy_loss, policy_metrics
+
+
+def _scalar_like(value: Any, like: torch.Tensor) -> torch.Tensor:
+    value = tu.unwrap_non_tensor_data(value)
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device=like.device, dtype=like.dtype)
+    return like.new_tensor(float(value))
+
+
+def _agg_loss_global_batch_info(config: ActorConfig) -> dict[str, Any]:
+    global_batch_info = getattr(config, "global_batch_info", {}) or {}
+    return {key: value for key, value in global_batch_info.items() if key in _AGG_LOSS_GLOBAL_BATCH_INFO_KEYS}
 
 
 def distillation_loss(
@@ -451,7 +444,7 @@ def distillation_loss(
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
         policy_loss_fn = get_policy_loss_fn(loss_config.policy_loss_mode)
-        for k, v in config.global_batch_info.items():
+        for k, v in _agg_loss_global_batch_info(config).items():
             loss_config.global_batch_info[k] = v
         log_prob = no_padding_2_padding(model_output["log_probs"], data)
         old_log_prob = data["old_log_probs"]
@@ -476,22 +469,33 @@ def distillation_loss(
                 loss_mat=distillation_losses,
                 loss_mask=effective_response_mask,
                 loss_agg_mode=loss_agg_mode,
-                **config.global_batch_info,
+                **_agg_loss_global_batch_info(config),
             )
         else:
             response_weight = float(getattr(loss_config, "response_stream_weight", 1.0))
             rejected_weight = float(getattr(loss_config, "rejected_draft_stream_weight", 1.0))
+            global_batch_info = getattr(config, "global_batch_info", {}) or {}
             response_count = effective_response_mask.sum().to(dtype=distillation_losses.dtype)
             rejected_count = rejected_draft_mask.sum().to(dtype=distillation_losses.dtype)
             response_sum = (distillation_losses * effective_response_mask).sum()
             rejected_sum = (rejected_draft_losses * rejected_draft_mask).sum()
-            denom = response_weight * response_count + rejected_weight * rejected_count
+            global_response_count = global_batch_info.get("batch_num_tokens")
+            if global_response_count is None:
+                global_response_count = response_count
+            global_rejected_count = global_batch_info.get("opd_rejected_draft_batch_num_tokens")
+            if global_rejected_count is None:
+                global_rejected_count = rejected_count
+            denom = (
+                response_weight * _scalar_like(global_response_count, response_count)
+                + rejected_weight * _scalar_like(global_rejected_count, rejected_count)
+            )
             if denom.item() <= 0:
                 distillation_loss = (response_sum + rejected_sum) * 0.0
             else:
-                distillation_loss = (
-                    response_weight * response_sum + rejected_weight * rejected_sum
-                ) / denom
+                distillation_loss = (response_weight * response_sum + rejected_weight * rejected_sum) / denom
+                distillation_loss = distillation_loss * _scalar_like(
+                    global_batch_info.get("dp_size", 1), distillation_loss
+                )
             distillation_metrics["distillation/combined_token_count"] = Metric(
                 AggregationType.SUM, response_count.detach() + rejected_count.detach()
             )

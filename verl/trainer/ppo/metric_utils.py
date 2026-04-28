@@ -113,8 +113,6 @@ def compute_dflash_rollout_metrics(batch: DataProto) -> dict[str, Any]:
         if values is None:
             continue
         metrics[f"{metric_prefix}/mean"] = float(np.mean(values))
-        metrics[f"{metric_prefix}/max"] = float(np.max(values))
-        metrics[f"{metric_prefix}/min"] = float(np.min(values))
 
     empty_values = _numeric_non_tensor_values(batch, "dflash_empty_reject_token_indices")
     if empty_values is not None:
