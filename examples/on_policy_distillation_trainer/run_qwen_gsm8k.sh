@@ -53,9 +53,10 @@ TEACHER_MODEL_PATH="$MAIN_MODEL_PATH"
 USE_POLICY_GRADIENT=False
 DISTILLATION_LOSS_MODE="k3"
 USE_FUSED_KERNELS=False
-TEMPERATURE=1.0
-
-# ROLLOUT_TEMPERATURE=0.0
+ROLLOUT_TEMPERATURE=0.0
+TEACHER_TEMPERATURE=1.0
+VAL_TEMPERATURE=0.0
+train_epochs=3
 
 DISTILLATION_LOSS_MAX_CLAMP=10.0
 DISTILLATION_LOG_PROB_MIN_CLAMP=-10.0
@@ -79,7 +80,7 @@ STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT
 USE_DYNAMIC_BSZ=True
 DFLASH_ATTENTION_IMPL="flex_attention"
 DFLASH_LM_HEAD_CHUNK_SIZE=2048
-DFLASH_RESPONSE_ANCHOR_STRIDE=1
+DFLASH_RESPONSE_ANCHOR_STRIDE=1 # 控制 response 里用于构造 DFLASH anchor/segment 的密度, 1代表全部计算，2代表隔一个计算一个
 
 STUDENT_WORLD_SIZE=6
 
@@ -142,8 +143,8 @@ DISTILLATION=(
     distillation.teacher_models.teacher_model.model_path="$TEACHER_MODEL_PATH"
     distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=1
     distillation.teacher_models.teacher_model.inference.name=$ROLLOUT_NAME
-    distillation.teacher_models.teacher_model.inference.temperature=$TEMPERATURE
-    distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.5
+    distillation.teacher_models.teacher_model.inference.temperature=$TEACHER_TEMPERATURE
+    distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.45
     distillation.teacher_models.teacher_model.inference.enforce_eager=$ENFORCE_EAGER
     distillation.teacher_models.teacher_model.inference.max_model_len=$MAX_NUM_TOKENS
     distillation.teacher_models.teacher_model.inference.max_num_batched_tokens=$MAX_NUM_TOKENS
@@ -152,12 +153,14 @@ DISTILLATION=(
     distillation.distillation_loss.topk=1
     distillation.distillation_loss.use_task_rewards=False
     distillation.distillation_loss.use_policy_gradient=$USE_POLICY_GRADIENT
+    distillation.distillation_loss.response_stream_weight=1.0
+    distillation.distillation_loss.rejected_draft_stream_weight=2.0
     distillation.distillation_loss.loss_max_clamp=$DISTILLATION_LOSS_MAX_CLAMP
     distillation.distillation_loss.log_prob_min_clamp=$DISTILLATION_LOG_PROB_MIN_CLAMP
 )
 
 STUDENT=(
-    actor_rollout_ref.actor.optim.lr=1e-6
+    actor_rollout_ref.actor.optim.lr=5e-6
     actor_rollout_ref.actor.ppo_mini_batch_size=$TRAIN_PROMPT_BSZ
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$STUDENT_MICRO_BATCH_SIZE_PER_GPU
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$STUDENT_MAX_TOKEN_LEN_PER_GPU
@@ -175,17 +178,12 @@ ROLLOUT=(
     actor_rollout_ref.rollout.name=$ROLLOUT_NAME
     # actor_rollout_ref.rollout.free_cache_engine=False
     
-    actor_rollout_ref.rollout.temperature=$TEMPERATURE
-    actor_rollout_ref.rollout.val_kwargs.temperature=$TEMPERATURE
-
-    # actor_rollout_ref.rollout.do_sample=False
-    # actor_rollout_ref.rollout.temperature=$ROLLOUT_TEMPERATURE
-    # actor_rollout_ref.rollout.top_k=1
-    # actor_rollout_ref.rollout.top_p=1.0
-    # actor_rollout_ref.rollout.val_kwargs.do_sample=False
-    # actor_rollout_ref.rollout.val_kwargs.temperature=$ROLLOUT_TEMPERATURE
-    # actor_rollout_ref.rollout.val_kwargs.top_k=1
-    # actor_rollout_ref.rollout.val_kwargs.top_p=1.0
+    actor_rollout_ref.rollout.temperature=$ROLLOUT_TEMPERATURE
+    actor_rollout_ref.rollout.val_kwargs.do_sample=False
+    actor_rollout_ref.rollout.val_kwargs.temperature=$VAL_TEMPERATURE
+    actor_rollout_ref.rollout.val_kwargs.top_k=1
+    actor_rollout_ref.rollout.val_kwargs.top_p=1.0
+    actor_rollout_ref.rollout.val_kwargs.n=1
 
     actor_rollout_ref.rollout.load_format=auto
     # actor_rollout_ref.rollout.gpu_memory_utilization=0.9
@@ -199,7 +197,7 @@ ROLLOUT=(
     +actor_rollout_ref.rollout.engine_kwargs.sglang.tp_size=1
     +actor_rollout_ref.rollout.engine_kwargs.sglang.dtype=bfloat16
     +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=fa3
-    +actor_rollout_ref.rollout.engine_kwargs.sglang.mem_fraction_static=0.5
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.mem_fraction_static=0.45
     +actor_rollout_ref.rollout.engine_kwargs.sglang.trust_remote_code=True
 )
 
@@ -219,7 +217,7 @@ TRAINER=(
     trainer.save_freq=$save_freq
     trainer.test_freq=$TEST_FREQ
     trainer.rollout_speed_test_only=True
-    trainer.total_epochs=1
+    trainer.total_epochs=$train_epochs
     trainer.val_before_train=$VAL_BEFORE_TRAIN
     trainer.resume_mode=disable
     trainer.log_val_generations=10
