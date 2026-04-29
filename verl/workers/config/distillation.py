@@ -117,6 +117,9 @@ class DistillationLossConfig(BaseConfig):
                 " wrt model weights does not depend on teacher log probabilities."
             )
 
+        if self.loss_mode == "target_ce" and self.use_policy_gradient:
+            raise ValueError("target_ce is a teacher-free supervised CE loss and requires use_policy_gradient=False.")
+
 
 @dataclass
 class DistillationTeacherModelConfig(BaseConfig):
@@ -262,6 +265,10 @@ class DistillationConfig(BaseConfig):
 
     def __post_init__(self):
         if not self.enabled:
+            return
+
+        if not self.distillation_loss.loss_settings.requires_teacher:
+            self.teacher_models = {}
             return
 
         self.teacher_models = self._resolve_teacher_models()

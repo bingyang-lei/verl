@@ -39,6 +39,7 @@ from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto
 from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
 from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.ppo.utils import need_teacher_policy
 from verl.utils.chat_template import apply_chat_template, initialize_system_prompt
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
@@ -251,24 +252,12 @@ class AgentLoopOutput(BaseModel):
             output["extra_fields"].pop("teacher_logprobs", None),
         )
         dflash_reject_token_indices = output["extra_fields"].pop("dflash_reject_token_indices", None)
-        dflash_rejected_draft_fields = {
-            key: output["extra_fields"].pop(key, None)
-            for key in (
-                "dflash_rejected_draft_anchor_indices",
-                "dflash_rejected_draft_offsets",
-                "dflash_rejected_draft_token_ids",
-                "dflash_rejected_draft_teacher_logprobs",
-            )
-        }
         if teacher_ids is not None:
             output["teacher_ids"] = teacher_ids
         if teacher_logprobs is not None:
             output["teacher_logprobs"] = teacher_logprobs
         if dflash_reject_token_indices is not None:
             output["dflash_reject_token_indices"] = dflash_reject_token_indices
-        for key, value in dflash_rejected_draft_fields.items():
-            if value is not None:
-                output[key] = value
         return output
 
 
@@ -502,7 +491,8 @@ class AgentLoopWorker:
         self.model_config: HFModelConfig = omega_conf_to_dataclass(model_config)
         self.distillation_config = config.get("distillation", None)
         self.distillation_enabled = is_distillation_enabled(self.distillation_config)
-        if self.distillation_enabled:
+        self.use_teacher_policy = need_teacher_policy(config)
+        if self.use_teacher_policy:
             self.distillation_config: DistillationConfig = omega_conf_to_dataclass(self.distillation_config)
             self.distillation_loss_config: DistillationLossConfig = self.distillation_config.distillation_loss
             self.teacher_key: str = self.distillation_config.teacher_key
@@ -1037,7 +1027,7 @@ class AgentLoopWorker:
         sample_kwargs: Optional[dict[str, Any]] = None,
     ) -> None:
         """Compute teacher logprobs for single sample."""
-        if self.distillation_enabled and not validate:
+        if self.use_teacher_policy and not validate:
             routing_key = None
             if sample_kwargs is not None:
                 routing_value = sample_kwargs.get(self.teacher_key)
@@ -1199,6 +1189,7 @@ class AgentLoopManager:
 
         self.teacher_model_manager = teacher_model_manager
         self.distillation_enabled = is_distillation_enabled(self.config.get("distillation", None))
+        self.use_teacher_policy = need_teacher_policy(config)
 
         assert worker_group is not None or self.rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
 
@@ -1283,7 +1274,7 @@ class AgentLoopManager:
         load_balancer_handle = self.global_load_balancer
         servers = list(zip(self.server_addresses, self.server_handles, strict=True))
 
-        if self.distillation_enabled:
+        if self.use_teacher_policy:
             # teacher_model_manager exposes per-teacher dicts keyed by teacher key.
             teacher_servers = {
                 key: list(

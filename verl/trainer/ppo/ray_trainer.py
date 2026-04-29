@@ -727,11 +727,9 @@ class RayPPOTrainer:
         for benchmark_name, _, _, dataloader in self.rollout_speed_test_dataloaders:
             benchmark_timing_raw: dict[str, float] = {}
             benchmark_outputs: list[DataProto] = []
-            sample_count = 0
 
             for test_data in dataloader:
                 test_batch = DataProto.from_single_dict(test_data)
-                sample_count += len(test_batch.batch)
 
                 if "uid" not in test_batch.non_tensor_batch:
                     test_batch.non_tensor_batch["uid"] = np.array(
@@ -769,7 +767,6 @@ class RayPPOTrainer:
             merged_output = self._concat_rollout_non_tensor_outputs(benchmark_outputs)
             rollout_metrics = compute_sglang_rollout_metrics(merged_output, benchmark_timing_raw)
             metric_prefix = f"test_rollout/{benchmark_name}"
-            metric_dict[f"{metric_prefix}/num_samples"] = sample_count
             for key, value in rollout_metrics.items():
                 metric_name = key[len("rollout/") :] if key.startswith("rollout/") else key
                 metric_dict[f"{metric_prefix}/{metric_name}"] = value
@@ -971,6 +968,11 @@ class RayPPOTrainer:
         # Note: mode is always "async" since sync mode is deprecated
         self.async_rollout_mode = True
 
+        if is_distillation_enabled(self.config.get("distillation")):
+            self.distillation_config: DistillationConfig = omega_conf_to_dataclass(self.config.distillation)
+        else:
+            self.distillation_config = None
+
         # initialize teacher loop manager
         if self.use_teacher_policy:
             from verl.experimental.teacher_loop import MultiTeacherModelManager
@@ -980,10 +982,8 @@ class RayPPOTrainer:
                 config=self.config,
                 resource_pool=teacher_resource_pool,
             )
-            self.distillation_config: DistillationConfig = omega_conf_to_dataclass(self.config.distillation)
         else:
             self.teacher_model_manager = None
-            self.distillation_config = None
 
         # Support custom AgentLoopManager via config
         manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
@@ -1000,7 +1000,7 @@ class RayPPOTrainer:
         # the rollout data may not contain reward_model/ground_truth fields at all, so
         # reward loop should be skipped entirely.
         use_task_rewards = True
-        if self.use_teacher_policy:
+        if is_distillation_enabled(self.config.get("distillation")):
             use_task_rewards = self.config.distillation.distillation_loss.use_task_rewards
         enable_agent_reward_loop = (
             not self.use_rm or self.config.reward.reward_model.enable_resource_pool

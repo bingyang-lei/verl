@@ -28,3 +28,6 @@ sglang在投机采样的情况下进行rollout生成，同时记下每个sample�
 上面那种实现虽然正确，但存在一个问题，就是，对于OPD训练来说，目标是让draft model尽可能接近主模型的分布，因此实际上draft model起草过程中，被拒绝的token才是最需要被学习，得到信号的，但上面那种方法，起草被拒绝的token，大部分在计算student_log_probs中，被截断机制拒绝了，这导致大部分信号都来自那些本来就学的好的token，这会导致训练效果变差。
 
 但如何解决这个问题，我存在犹豫，因为上面那种机制的好处是可以直接一整段一整段的计算student_log_prob和teacher_log_prob的差异，而且由于存在anchor，一个sample中也可以并行计算多个位置的student_log_prob，但如果换成想要得到被拒绝token的信号（比如现在起草16个token, 只接受9个, 最后7个都拒绝），那似乎就只能对于一个样本按顺序rollout来计算student_log_prob? 这样会不会非常慢？请你给我一些实现建议。
+
+
+<!-- prompt+{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}(每个字母代表一个token)，其中，sglang返回的被target model拒绝的的地方的idx_list为：5, 11, 16(从0开始计数，这说明其中f, l, q这三个token，是在sglang的投机解码中，由target model生成的)，则anchor为：-1,5,11,16，因此起草时，会分别用prompt, prompt+{a,b,c,d,e,f}, prompt+{a,b,c,d,e,f,g,h,i,j,k,l}, prompt+{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}作为已知context，同时，需要对prompt+{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}这条样本全文做一次prefill，得到全文hidden_states，供draft model来使用。假设现在block_size为7，则draft model根据prompt预测出a',b',c',d',e',f',g'这7个token，直接算这7个token的draft model logits和ground_truth_id a,b,c,d,e,f,g的ce loss即可 -->

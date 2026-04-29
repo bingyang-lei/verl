@@ -37,6 +37,7 @@ DistillationLossFn = Callable[
 ]
 
 _AGG_LOSS_GLOBAL_BATCH_INFO_KEYS = {"dp_size", "batch_num_tokens", "global_batch_size", "loss_scale_factor"}
+TEACHER_FREE_DISTILLATION_LOSSES = {"target_ce"}
 
 
 def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
@@ -44,6 +45,28 @@ def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
     if config is None:
         return False
     return config.enabled
+
+
+def _get_distillation_loss_mode(config: Any) -> Optional[str]:
+    if config is None:
+        return None
+    loss_config = None
+    if hasattr(config, "get"):
+        loss_config = config.get("distillation_loss", None)
+    if loss_config is None:
+        loss_config = getattr(config, "distillation_loss", None)
+    if loss_config is None:
+        return None
+    if hasattr(loss_config, "get"):
+        return loss_config.get("loss_mode", None)
+    return getattr(loss_config, "loss_mode", None)
+
+
+def distillation_requires_teacher(config: Optional[DistillationConfig]) -> bool:
+    """Return whether enabled distillation needs a separate teacher policy."""
+    if not is_distillation_enabled(config):
+        return False
+    return _get_distillation_loss_mode(config) not in TEACHER_FREE_DISTILLATION_LOSSES
 
 
 @dataclass
@@ -60,14 +83,15 @@ class DistillationLossSettings(BaseConfig):
     names: str | list[str] = field(default_factory=list)
     use_topk: bool = False
     use_estimator: bool = False
+    requires_teacher: bool = True
 
     _mutable_fields = {"names"}
 
     def __post_init__(self):
         self.names = [self.names] if isinstance(self.names, str) else self.names
-        if sum([self.use_topk, self.use_estimator]) != 1:
+        if self.use_topk and self.use_estimator:
             raise ValueError(
-                f"Expected only one of use_estimator, use_topk, but got {self.use_estimator=}, {self.use_topk=}."
+                f"Expected at most one of use_estimator, use_topk, but got {self.use_estimator=}, {self.use_topk=}."
             )
 
 
@@ -322,12 +346,13 @@ def distillation_ppo_loss(
         data=data, key="global_batch_size", default=None
     )
     config.global_batch_info["loss_scale_factor"] = getattr(config, "loss_scale_factor", None)
-    config.global_batch_info["opd_rejected_draft_batch_num_tokens"] = tu.get_non_tensor_data(
-        data=data, key="opd_rejected_draft_batch_num_tokens", default=None
+    config.global_batch_info["target_ce_batch_num_tokens"] = tu.get_non_tensor_data(
+        data=data, key="target_ce_batch_num_tokens", default=None
     )
-    distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data)
+    distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data, dp_group=dp_group)
     if not distillation_loss_config.use_task_rewards:
-        distill_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
+        if distillation_loss_config.loss_mode != "target_ce":
+            distill_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
         return distill_loss, distill_metrics
 
     policy_loss, policy_metrics = ppo_loss(config, model_output, data, dp_group)
@@ -338,7 +363,8 @@ def distillation_ppo_loss(
         distillation_loss_config.distillation_loss_coef if distillation_loss_config.use_task_rewards else 1.0
     )
     policy_loss += distill_loss * distillation_loss_coef
-    policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
+    if distillation_loss_config.loss_mode != "target_ce":
+        policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
 
     return policy_loss, policy_metrics
 
@@ -355,11 +381,75 @@ def _agg_loss_global_batch_info(config: ActorConfig) -> dict[str, Any]:
     return {key: value for key, value in global_batch_info.items() if key in _AGG_LOSS_GLOBAL_BATCH_INFO_KEYS}
 
 
+def _all_reduce_sum_detached(value: torch.Tensor, dp_group=None) -> tuple[torch.Tensor, int]:
+    result = value.detach().clone()
+    dp_size = 1
+    if dp_group is not None and torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.all_reduce(result, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+        dp_size = torch.distributed.get_world_size(group=dp_group)
+    return result, dp_size
+
+
+def _output_scalar(model_output: dict, key: str, like: torch.Tensor) -> torch.Tensor:
+    value = model_output.get(key)
+    if value is None:
+        return like.new_tensor(0.0)
+    if isinstance(value, torch.Tensor):
+        return value.detach().to(device=like.device, dtype=like.dtype)
+    return like.new_tensor(float(value))
+
+
+def _aggregate_target_ce_loss(
+    *,
+    distillation_losses: torch.Tensor,
+    effective_response_mask: torch.Tensor,
+    model_output: dict,
+    global_batch_info: dict[str, Any],
+    dp_group=None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    mask = effective_response_mask.to(device=distillation_losses.device, dtype=distillation_losses.dtype)
+    local_token_count = mask.sum()
+    local_loss_sum = (distillation_losses * mask).sum()
+    configured_global_token_count = global_batch_info.get("target_ce_batch_num_tokens")
+    if configured_global_token_count is None:
+        global_token_count, dp_size = _all_reduce_sum_detached(local_token_count, dp_group=dp_group)
+    else:
+        global_token_count = _scalar_like(configured_global_token_count, local_token_count)
+        dp_size_value = tu.unwrap_non_tensor_data(global_batch_info.get("dp_size", 1) or 1)
+        if isinstance(dp_size_value, torch.Tensor):
+            dp_size_value = dp_size_value.detach().item()
+        dp_size = int(dp_size_value)
+
+    if global_token_count.item() <= 0:
+        target_ce_loss = local_loss_sum * 0.0
+        global_ce_loss = local_loss_sum.detach().new_tensor(0.0)
+    else:
+        target_ce_loss = local_loss_sum / global_token_count * dp_size
+        global_loss_sum, _ = _all_reduce_sum_detached(local_loss_sum, dp_group=dp_group)
+        global_ce_loss = global_loss_sum / global_token_count
+
+    local_anchor_count = _output_scalar(model_output, "opd_anchor_count", distillation_losses)
+    if local_anchor_count.item() == 0:
+        local_anchor_count = _output_scalar(model_output, "opd_valid_anchor_count", distillation_losses)
+    local_skipped_anchor_count = _output_scalar(model_output, "opd_skipped_anchor_count", distillation_losses)
+    global_anchor_count, _ = _all_reduce_sum_detached(local_anchor_count, dp_group=dp_group)
+    global_skipped_anchor_count, _ = _all_reduce_sum_detached(local_skipped_anchor_count, dp_group=dp_group)
+
+    metrics = {
+        "ce/loss": Metric(AggregationType.SUM, global_ce_loss),
+        "ce/token_count": Metric(AggregationType.MEAN, global_token_count),
+        "ce/anchor_count": Metric(AggregationType.SUM, global_anchor_count),
+        "ce/skipped_anchor_count": Metric(AggregationType.SUM, global_skipped_anchor_count),
+    }
+    return target_ce_loss, metrics
+
+
 def distillation_loss(
     config: ActorConfig,
     distillation_config: DistillationConfig,
     model_output: dict,
     data: TensorDict,
+    dp_group=None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the distillation loss and related metrics.
@@ -386,6 +476,16 @@ def distillation_loss(
     )
     response_mask = _padded_response_mask(data["response_mask"])
     effective_response_mask = get_effective_distillation_response_mask(data=data, model_output=model_output)
+    if loss_config.loss_mode == "target_ce":
+        target_ce_loss, target_ce_metrics = _aggregate_target_ce_loss(
+            distillation_losses=distillation_losses,
+            effective_response_mask=effective_response_mask,
+            model_output=model_output,
+            global_batch_info=getattr(config, "global_batch_info", {}) or {},
+            dp_group=dp_group,
+        )
+        distillation_metrics.update(target_ce_metrics)
+        return target_ce_loss, distillation_metrics
     loss_agg_mode = config.loss_agg_mode
 
     distillation_metrics.update(
@@ -501,6 +601,26 @@ def distillation_loss(
             )
 
     return distillation_loss, distillation_metrics
+
+
+@register_distillation_loss(
+    DistillationLossSettings(names=["target_ce"], requires_teacher=False)
+)  # type: ignore[arg-type]
+def compute_target_ce_loss(
+    config: ActorConfig,
+    distillation_config: DistillationConfig,
+    model_output: dict,
+    data: TensorDict,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Compute teacher-free CE over the DFLASH-selected rollout target tokens."""
+    student_log_probs = no_padding_2_padding(model_output["log_probs"], data)
+    response_mask_bool = get_effective_distillation_response_mask(data=data, model_output=model_output)
+    if student_log_probs.shape != response_mask_bool.shape:
+        raise ValueError(
+            f"target_ce log_probs shape {tuple(student_log_probs.shape)} does not match "
+            f"CE mask shape {tuple(response_mask_bool.shape)}."
+        )
+    return -student_log_probs, {}
 
 
 @register_distillation_loss(DistillationLossSettings(names=["forward_kl_topk"], use_topk=True))  # type: ignore[arg-type]

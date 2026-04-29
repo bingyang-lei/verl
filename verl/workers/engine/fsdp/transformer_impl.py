@@ -640,7 +640,55 @@ class FSDPEngine(BaseEngine):
         raise NotImplementedError
 
     def _compute_extra_global_batch_info(self, data: TensorDict) -> dict[str, float]:
-        return {}
+        if not self._is_composed_dflash_module():
+            return {}
+        draft_block_size = self._get_composed_dflash_block_size()
+        future_token_budget = max(draft_block_size - 1, 0)
+        if future_token_budget <= 0:
+            return {"target_ce_batch_num_tokens": 0.0}
+
+        response_mask = data["response_mask"]
+        response_lengths = response_mask.sum(dim=1).to(torch.long)
+        batch_size = int(data.batch_size[0])
+        raw_reject_indices = tu.get_non_tensor_data(
+            data=data, key="dflash_reject_token_indices", default=None
+        )
+        reject_indices = self._normalize_dflash_reject_indices(raw_reject_indices, batch_size=batch_size)
+        if len(reject_indices) != batch_size:
+            raise ValueError(
+                "DFLASH target_ce reject metadata batch size mismatch: "
+                f"got {len(reject_indices)} entries for batch_size={batch_size}."
+            )
+
+        local_count = 0
+        for sample_idx, sample_reject_indices in enumerate(reject_indices):
+            response_len = int(response_lengths[sample_idx].item())
+            if response_len <= 0:
+                continue
+            anchors = [-1] + sorted({idx for idx in sample_reject_indices if 0 <= idx < response_len})
+            for anchor in anchors:
+                first_label = anchor + 1
+                if first_label >= response_len:
+                    continue
+                local_count += min(response_len - first_label, future_token_budget)
+
+        global_count = torch.tensor(float(local_count), dtype=torch.float32, device=get_device_id())
+        torch.distributed.all_reduce(
+            global_count, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+        )
+        return {"target_ce_batch_num_tokens": float(global_count.item())}
+
+    def _get_composed_dflash_block_size(self) -> int:
+        module = getattr(self, "module", None)
+        while module is not None and hasattr(module, "module"):
+            module = module.module
+        draft_model = getattr(module, "draft_model", None)
+        block_size = getattr(draft_model, "block_size", None)
+        if block_size is None:
+            block_size = getattr(getattr(draft_model, "config", None), "block_size", None)
+        if block_size is None:
+            raise ValueError("Composed DFLASH target_ce requires draft_model.block_size.")
+        return int(block_size)
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
@@ -986,20 +1034,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         return count
 
     def _compute_extra_global_batch_info(self, data: TensorDict) -> dict[str, float]:
-        if not self._is_composed_dflash_module():
-            return {}
-        raw_token_ids = tu.get_non_tensor_data(data=data, key="dflash_rejected_draft_token_ids", default=None)
-        batch_size = int(data.batch_size[0])
-        local_count = self._count_dflash_rejected_draft_tokens(
-            raw_token_ids,
-            batch_size=batch_size,
-            max_tokens_per_sample=self._get_dflash_rejected_draft_max_tokens_per_sample(),
-        )
-        global_count = torch.tensor(float(local_count), dtype=torch.float32, device=get_device_id())
-        torch.distributed.all_reduce(
-            global_count, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
-        )
-        return {"opd_rejected_draft_batch_num_tokens": float(global_count.item())}
+        return {}
 
     @staticmethod
     def _normalize_dflash_reject_indices(raw_indices, batch_size: int) -> list[list[int]]:
@@ -1311,11 +1346,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "dflash_prompt_lengths": prompt_lengths,
             "dflash_response_lengths": response_lengths,
             "dflash_reject_token_indices": reject_tensor,
-            **self._build_dflash_rejected_draft_tensors(
-                micro_batch=micro_batch,
-                batch_size=batch_size,
-                device=input_ids.device,
-            ),
             "dflash_calculate_entropy": tu.get_non_tensor_data(
                 data=micro_batch, key="calculate_entropy", default=False
             ),
@@ -1517,6 +1547,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if dflash_rejected_draft_loss_mask is not None:
                 model_output["opd_rejected_draft_loss_mask"] = dflash_rejected_draft_loss_mask
             for source_key, output_key in (
+                ("dflash_opd_anchor_count", "opd_anchor_count"),
+                ("dflash_opd_skipped_anchor_count", "opd_skipped_anchor_count"),
                 ("dflash_opd_valid_anchor_count", "opd_valid_anchor_count"),
                 ("dflash_opd_skipped_sample_count", "opd_skipped_sample_count"),
                 ("dflash_opd_empty_reject_sample_count", "opd_empty_reject_sample_count"),

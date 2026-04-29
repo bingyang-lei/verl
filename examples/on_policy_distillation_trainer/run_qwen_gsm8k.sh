@@ -42,8 +42,6 @@ TEST_JSONLS=(
 )
 
 STUDENT_MODEL="Qwen3-4B-dflash"
-TEACHER_MODEL="Qwen3-4B"
-TEACHER_MODEL_PATH="$MAIN_MODEL_PATH"
 
 # USE_POLICY_GRADIENT=False
 # DISTILLATION_LOSS_MODE="k3"
@@ -51,13 +49,12 @@ TEACHER_MODEL_PATH="$MAIN_MODEL_PATH"
 # USE_FUSED_KERNELS=False
 
 USE_POLICY_GRADIENT=False
-DISTILLATION_LOSS_MODE="k3"
+DISTILLATION_LOSS_MODE="target_ce"
 USE_FUSED_KERNELS=False
 ROLLOUT_TEMPERATURE=0.0
-TEACHER_TEMPERATURE=1.0
 VAL_TEMPERATURE=0.0
 train_epochs=3
-
+LR=1e-5
 DISTILLATION_LOSS_MAX_CLAMP=10.0
 DISTILLATION_LOG_PROB_MIN_CLAMP=-10.0
 
@@ -66,9 +63,9 @@ WANDB_PROJECT='verl-dflash-opd'
 MAX_PROMPT=512
 MAX_RESPONSE_LENGTH=4096
 MAX_NUM_TOKENS=$(( MAX_PROMPT + MAX_RESPONSE_LENGTH + 1 ))
-TRAIN_PROMPT_BSZ=24
+TRAIN_PROMPT_BSZ=40
 UPDATE_ACCUMULATION_STEPS=10
-save_freq=300
+save_freq=1000
 TEST_FREQ=${TEST_FREQ:-20}
 VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-True}
 if (( TEST_FREQ > 0 && TEST_FREQ % UPDATE_ACCUMULATION_STEPS != 0 )); then
@@ -80,17 +77,13 @@ STUDENT_MAX_TOKEN_LEN_PER_GPU=$(( STUDENT_MICRO_BATCH_SIZE_PER_GPU * (MAX_PROMPT
 USE_DYNAMIC_BSZ=True
 DFLASH_ATTENTION_IMPL="flex_attention"
 DFLASH_LM_HEAD_CHUNK_SIZE=2048
-DFLASH_RESPONSE_ANCHOR_STRIDE=1 # 控制 response 里用于构造 DFLASH anchor/segment 的密度, 1代表全部计算，2代表隔一个计算一个
 
-STUDENT_WORLD_SIZE=6
+STUDENT_WORLD_SIZE=8
 
-TEACHER_WORLD_SIZE=2
-
-inference_max_num_seqs=256
 rollout_max_num_seqs=256
 SP=1
 
-EXP_NAME="fsdp/student-teacher/loss-${DISTILLATION_LOSS_MODE}/train-${TRAIN_JSONL_NAME}-update-accumulation-steps"
+EXP_NAME="fsdp/target-ce/loss-${DISTILLATION_LOSS_MODE}/train-${TRAIN_JSONL_NAME}-update-accumulation-steps"
 CKPT_DIR="checkpoints/${WANDB_PROJECT}/${EXP_NAME}"
 
 ENFORCE_EAGER=False # true for faster debugging
@@ -127,7 +120,6 @@ MODEL=(
     +actor_rollout_ref.model.override_config.verl_dflash_draft_model_path="$DRAFT_MODEL_PATH"
     +actor_rollout_ref.model.override_config.verl_dflash_attention_impl="$DFLASH_ATTENTION_IMPL"
     +actor_rollout_ref.model.override_config.verl_dflash_lm_head_chunk_size=$DFLASH_LM_HEAD_CHUNK_SIZE
-    +actor_rollout_ref.model.override_config.verl_dflash_response_anchor_stride=$DFLASH_RESPONSE_ANCHOR_STRIDE
     actor_rollout_ref.model.enable_gradient_checkpointing=False
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=$USE_FUSED_KERNELS
@@ -138,29 +130,15 @@ MODEL=(
 
 DISTILLATION=(
     distillation.enabled=True
-    distillation.n_gpus_per_node=$TEACHER_WORLD_SIZE
-    distillation.nnodes=1
-    distillation.teacher_models.teacher_model.model_path="$TEACHER_MODEL_PATH"
-    distillation.teacher_models.teacher_model.inference.tensor_model_parallel_size=1
-    distillation.teacher_models.teacher_model.inference.name=$ROLLOUT_NAME
-    distillation.teacher_models.teacher_model.inference.temperature=$TEACHER_TEMPERATURE
-    distillation.teacher_models.teacher_model.inference.gpu_memory_utilization=0.45
-    distillation.teacher_models.teacher_model.inference.enforce_eager=$ENFORCE_EAGER
-    distillation.teacher_models.teacher_model.inference.max_model_len=$MAX_NUM_TOKENS
-    distillation.teacher_models.teacher_model.inference.max_num_batched_tokens=$MAX_NUM_TOKENS
-    distillation.teacher_models.teacher_model.inference.max_num_seqs=$inference_max_num_seqs
     distillation.distillation_loss.loss_mode=$DISTILLATION_LOSS_MODE
-    distillation.distillation_loss.topk=1
     distillation.distillation_loss.use_task_rewards=False
     distillation.distillation_loss.use_policy_gradient=$USE_POLICY_GRADIENT
-    distillation.distillation_loss.response_stream_weight=1.0
-    distillation.distillation_loss.rejected_draft_stream_weight=2.0
     distillation.distillation_loss.loss_max_clamp=$DISTILLATION_LOSS_MAX_CLAMP
     distillation.distillation_loss.log_prob_min_clamp=$DISTILLATION_LOG_PROB_MIN_CLAMP
 )
 
 STUDENT=(
-    actor_rollout_ref.actor.optim.lr=5e-6
+    actor_rollout_ref.actor.optim.lr=$LR
     actor_rollout_ref.actor.ppo_mini_batch_size=$TRAIN_PROMPT_BSZ
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$STUDENT_MICRO_BATCH_SIZE_PER_GPU
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$STUDENT_MAX_TOKEN_LEN_PER_GPU
@@ -220,7 +198,7 @@ TRAINER=(
     trainer.total_epochs=$train_epochs
     trainer.val_before_train=$VAL_BEFORE_TRAIN
     trainer.resume_mode=disable
-    trainer.log_val_generations=10
+    trainer.log_val_generations=50
 )
 
 
